@@ -190,6 +190,155 @@ demean_cells_in_memory = function(Y, w, codes, sizes, tol = 1e-11, max_iter = 10
   Y
 }
 
+#' Fast local C++17 / OpenMP HDFE solver for DuckDB inputs
+#'
+#' Scans the required columns once from DuckDB into our compiled C++17 / OpenMP
+#' demean + Schur-PCG + sandwich meat engine, avoiding SQL temp-table writes
+#' and multi-pass CTE joins.
+#' @keywords internal
+execute_local_hdfe_cpp = function(inputs, xvars_sql, xvar_names) {
+  if (!isTRUE(getOption("dbreg.local_solver", TRUE))) {
+    return(NULL)
+  }
+  conn = inputs[["conn"]]
+  backend = detect_backend(conn)[["name"]]
+  fe = inputs[["fe"]]
+  vcov_type_req = inputs[["vcov_type_req"]]
+  if (!identical(backend, "duckdb") ||
+      length(fe) < 2L ||
+      isTRUE(inputs[["sql_only"]]) ||
+      isTRUE(inputs[["data_only"]]) ||
+      isTRUE(inputs[["verbose"]]) ||
+      !is.null(getOption("dbreg.ap_method")) ||
+      !is.null(getOption("dbreg.ap_max_iter")) ||
+      !is.null(getOption("dbreg.ap_tol")) ||
+      !is.null(getOption("dbreg.ap_batch_size")) ||
+      !(vcov_type_req %in% c("iid", "hc1", "cluster"))) {
+    return(NULL)
+  }
+
+  from_statement = inputs[["from_statement"]]
+  yvar = inputs[["yvar"]]
+  weights = inputs[["weights"]]
+  cluster_var = if (identical(vcov_type_req, "cluster")) inputs[["cluster_var"]] else NULL
+  ncols_fetch = 1L + length(xvar_names) + length(fe) + (!is.null(weights)) + (!is.null(cluster_var))
+  mem_budget = getOption("dbreg.local_solver_max_bytes", 2.5e9)
+  n_total_est = inputs[["n_total_est"]]
+  if (!is.null(n_total_est) && is.finite(n_total_est)) {
+    if (n_total_est < 1 || n_total_est * ncols_fetch * 8 > mem_budget) {
+      return(NULL)
+    }
+  }
+
+  all_vars = c(yvar, xvar_names)
+  all_sql = c(yvar, xvars_sql)
+  yx_cols = paste0("__v", seq_along(all_vars))
+  fe_cols = paste0("__fe", seq_along(fe))
+  sel = c(
+    paste0("CAST(", all_sql, " AS DOUBLE) AS ", yx_cols),
+    paste0(fe, " AS ", fe_cols),
+    if (!is.null(weights)) paste0("CAST(", weights, " AS DOUBLE) AS __w"),
+    if (!is.null(cluster_var)) paste0(cluster_var, " AS __cl")
+  )
+  sql = paste0("SELECT ", paste(sel, collapse = ", "), " ", from_statement)
+  df = tryCatch(dbGetQuery(conn, sql), error = function(e) NULL)
+  if (is.null(df) || nrow(df) < 1L) {
+    return(NULL)
+  }
+  n_total = as.numeric(nrow(df))
+  threads = as.integer(getOption("dbreg.threads", 4L))
+  if (!is.finite(threads) || threads < 1L) threads = 4L
+
+  tol = getOption("dbreg.ap_tol", 1e-10)
+  max_iter = as.integer(getOption("dbreg.fe_max_iter", 2000L))
+  res = tryCatch(
+    .Call(
+      "dbreg_fe_demean_cpp",
+      unname(as.list(df[yx_cols])),
+      unname(as.list(df[fe_cols])),
+      if (!is.null(weights)) df[["__w"]] else NULL,
+      if (!is.null(cluster_var)) df[["__cl"]] else NULL,
+      as.numeric(tol),
+      max_iter,
+      threads,
+      PACKAGE = "dbreg"
+    ),
+    error = function(e) NULL
+  )
+  if (is.null(res) || !isTRUE(res[["converged"]])) {
+    return(NULL)
+  }
+
+  S = res[["cross"]]
+  rownames(S) = all_vars
+  colnames(S) = all_vars
+  fit = fit_ols(S, yvar, xvar_names, drop_collinear = TRUE, verbose = FALSE)
+  betahat = fit[["coef"]]
+  xvar_names_kept = fit[["x"]]
+  collin_vars = fit[["dropped"]]
+  p_kept = length(xvar_names_kept)
+  rss = fit[["rss"]]
+  n_fe_levels = as.numeric(res[["n_fe_levels"]])
+  n_fe = length(fe)
+  df_fe = sum(n_fe_levels) - (n_fe - 1)
+  df_res = max(n_total - p_kept - df_fe, 1)
+
+  meat = NULL
+  n_params_cluster = p_kept + df_fe
+  if (vcov_type_req %in% c("hc1", "cluster")) {
+    kept_idx = match(xvar_names_kept, all_vars)
+    meat = .Call(
+      "dbreg_fe_meat_cpp",
+      res[["state"]],
+      as.integer(kept_idx),
+      as.numeric(betahat),
+      identical(vcov_type_req, "cluster"),
+      PACKAGE = "dbreg"
+    )
+    rownames(meat) = xvar_names_kept
+    colnames(meat) = xvar_names_kept
+    if (identical(vcov_type_req, "cluster")) {
+      attr(meat, "n_clusters") = as.numeric(res[["n_clusters"]])
+      if (identical(inputs[["ssc"]], "nested")) {
+        n_params_cluster = p_kept + df_fe - as.numeric(res[["nested_df"]])
+      }
+    }
+  }
+
+  vcov_mat = compute_vcov(
+    vcov_type = vcov_type_req,
+    strategy = "demean",
+    XtX_inv = fit[["bread"]],
+    rss = rss,
+    df_res = df_res,
+    nobs_orig = n_total,
+    n_params = n_params_cluster,
+    meat = meat
+  )
+  attr(vcov_mat, "rss") = rss
+  attr(vcov_mat, "tss") = as.numeric(res[["tss"]])
+
+  coeftable = gen_coeftable(betahat, vcov_mat, df_res)
+
+  list(
+    coeftable = coeftable,
+    vcov = vcov_mat,
+    fml = inputs[["fml"]],
+    yvar = yvar,
+    xvars = standardize_coef_names(xvar_names_kept),
+    collin.var = standardize_coef_names(collin_vars),
+    fe = fe,
+    weights = weights,
+    query_string = sql,
+    nobs = n_total,
+    nobs_orig = n_total,
+    strategy = "demean",
+    compression_ratio_est = inputs[["compression_ratio_est"]],
+    df_residual = df_res,
+    n_fe_levels = n_fe_levels
+  )
+}
+
 #' Fast 1-FE single-row SQL moments strategy
 #'
 #' Computes exact within-group demeaned cross-products and total TSS for any
@@ -218,7 +367,7 @@ execute_1fe_moments_fast = function(inputs, xvars_sql, xvar_names) {
   all_vars = c(yvar, xvar_names)
   all_sql = c(yvar, xvars_sql)
   m = length(all_vars)
-  if (m > 6L) {
+  if (m > 25L) {
     return(NULL)
   }
   from_statement = inputs[["from_statement"]]
@@ -230,78 +379,134 @@ execute_1fe_moments_fast = function(inputs, xvars_sql, xvar_names) {
     if (!is.null(w_col)) sprintf("%s AS __w_in", cast_dbl(w_col))
   )
 
-  inner_terms = character()
-  outer_cov_terms = character()
-  cov_names = character()
-  if (is.null(w_col)) {
-    w_cnt = cast_dbl("COUNT(*)")
-    inner_terms = c(
-      "CAST(COUNT(*) AS BIGINT) AS __n",
-      paste0(w_cnt, " AS __w"),
-      "AVG(__v1) AS __ym"
-    )
-    for (i in seq_len(m)) {
-      for (j in seq_len(i)) {
-        nm = sprintf("s_%d_%d", i, j)
-        cov_names = c(cov_names, nm)
-        inner_terms = c(inner_terms, sprintf("%s * COVAR_POP(__v%d, __v%d) AS __wcv_%d_%d", w_cnt, i, j, i, j))
-        outer_cov_terms = c(outer_cov_terms, sprintf("SUM(__wcv_%d_%d) AS %s", i, j, nm))
+  if (m <= 6L) {
+    inner_terms = character()
+    outer_cov_terms = character()
+    cov_names = character()
+    if (is.null(w_col)) {
+      w_cnt = cast_dbl("COUNT(*)")
+      inner_terms = c(
+        "CAST(COUNT(*) AS BIGINT) AS __n",
+        paste0(w_cnt, " AS __w"),
+        "AVG(__v1) AS __ym"
+      )
+      for (i in seq_len(m)) {
+        for (j in seq_len(i)) {
+          nm = sprintf("s_%d_%d", i, j)
+          cov_names = c(cov_names, nm)
+          inner_terms = c(inner_terms, sprintf("%s * COVAR_POP(__v%d, __v%d) AS __wcv_%d_%d", w_cnt, i, j, i, j))
+          outer_cov_terms = c(outer_cov_terms, sprintf("SUM(__wcv_%d_%d) AS %s", i, j, nm))
+        }
+      }
+    } else {
+      inner_terms = c(
+        "CAST(COUNT(*) AS BIGINT) AS __n",
+        "SUM(__w_in) AS __w",
+        "SUM(__w_in * __v1) / SUM(__w_in) AS __ym"
+      )
+      for (i in seq_len(m)) {
+        for (j in seq_len(i)) {
+          nm = sprintf("s_%d_%d", i, j)
+          cov_names = c(cov_names, nm)
+          inner_terms = c(
+            inner_terms,
+            sprintf("SUM(__w_in * __v%d * __v%d) - (SUM(__w_in * __v%d) * SUM(__w_in * __v%d)) / SUM(__w_in) AS __wcv_%d_%d", i, j, i, j, i, j)
+          )
+          outer_cov_terms = c(outer_cov_terms, sprintf("SUM(__wcv_%d_%d) AS %s", i, j, nm))
+        }
       }
     }
+
+    sql = paste0(
+      "WITH base AS (\n  SELECT ", paste(base_cols, collapse = ", "), " ", from_statement, "\n),\n",
+      "grp AS (\n  SELECT ", paste(inner_terms, collapse = ", "), "\n  FROM base\n  GROUP BY ", fe[1L], "\n)\n",
+      "SELECT\n  CAST(SUM(__n) AS BIGINT) AS n_total,\n  CAST(COUNT(*) AS BIGINT) AS n_fe1,\n",
+      "  SUM(__w) AS sum_w,\n  SUM(__w * __ym) AS sum_wy_raw,\n  SUM(__w * __ym * __ym) AS sum_wym_sq,\n  ",
+      paste(outer_cov_terms, collapse = ",\n  "), "\nFROM grp"
+    )
+    df = tryCatch(dbGetQuery(conn, sql), error = function(e) NULL)
+    if (is.null(df) || nrow(df) != 1L) {
+      return(NULL)
+    }
+    n_total = as.numeric(df[["n_total"]])
+    n_fe1 = as.numeric(df[["n_fe1"]])
+    sum_w = as.numeric(df[["sum_w"]])
+    if (!is.finite(n_total) || n_total < 1 || !is.finite(sum_w) || sum_w <= 0) {
+      return(NULL)
+    }
+
+    cross = matrix(0, nrow = m, ncol = m, dimnames = list(all_vars, all_vars))
+    idx = 1L
+    for (i in seq_len(m)) {
+      for (j in seq_len(i)) {
+        val = as.numeric(df[[cov_names[idx]]])
+        cross[i, j] = val
+        cross[j, i] = val
+        idx = idx + 1L
+      }
+    }
+    if (any(!is.finite(cross))) {
+      return(NULL)
+    }
+    sum_wy_raw = as.numeric(df[["sum_wy_raw"]])
+    sum_wym_sq = as.numeric(df[["sum_wym_sq"]])
+    tss_total = cross[1L, 1L] + max(0, sum_wym_sq - (sum_wy_raw^2) / sum_w)
   } else {
-    inner_terms = c(
-      "CAST(COUNT(*) AS BIGINT) AS __n",
-      "SUM(__w_in) AS __w",
-      "SUM(__w_in * __v1) / SUM(__w_in) AS __ym"
+    # Low-memory no-join path for m > 6 (e.g. many-covariates with 21 variables):
+    # only m SUM() states per group in the GROUP BY hash table, plus 1 ungrouped raw moments pass.
+    raw_terms = c(
+      "CAST(COUNT(*) AS BIGINT) AS n_total",
+      if (is.null(w_col)) paste0(cast_dbl("COUNT(*)"), " AS sum_w") else "SUM(__w_in) AS sum_w",
+      if (is.null(w_col)) "SUM(__v1) AS sum_wy_raw" else "SUM(__w_in * __v1) AS sum_wy_raw"
     )
+    btw_terms = "CAST(COUNT(*) AS BIGINT) AS n_fe1"
     for (i in seq_len(m)) {
       for (j in seq_len(i)) {
-        nm = sprintf("s_%d_%d", i, j)
-        cov_names = c(cov_names, nm)
-        inner_terms = c(
-          inner_terms,
-          sprintf("SUM(__w_in * __v%d * __v%d) - (SUM(__w_in * __v%d) * SUM(__w_in * __v%d)) / SUM(__w_in) AS __wcv_%d_%d", i, j, i, j, i, j)
+        raw_terms = c(
+          raw_terms,
+          if (is.null(w_col)) sprintf("SUM(__v%d * __v%d) AS r_%d_%d", i, j, i, j)
+          else sprintf("SUM(__w_in * __v%d * __v%d) AS r_%d_%d", i, j, i, j)
         )
-        outer_cov_terms = c(outer_cov_terms, sprintf("SUM(__wcv_%d_%d) AS %s", i, j, nm))
+        btw_terms = c(btw_terms, sprintf("SUM((__s%d * __s%d) / __w) AS b_%d_%d", i, j, i, j))
       }
     }
-  }
-
-  sql = paste0(
-    "WITH base AS (\n  SELECT ", paste(base_cols, collapse = ", "), " ", from_statement, "\n),\n",
-    "grp AS (\n  SELECT ", paste(inner_terms, collapse = ", "), "\n  FROM base\n  GROUP BY ", fe[1L], "\n)\n",
-    "SELECT\n  CAST(SUM(__n) AS BIGINT) AS n_total,\n  CAST(COUNT(*) AS BIGINT) AS n_fe1,\n",
-    "  SUM(__w) AS sum_w,\n  SUM(__w * __ym) AS sum_wy_raw,\n  SUM(__w * __ym * __ym) AS sum_wym_sq,\n  ",
-    paste(outer_cov_terms, collapse = ",\n  "), "\nFROM grp"
-  )
-  df = tryCatch(dbGetQuery(conn, sql), error = function(e) NULL)
-  if (is.null(df) || nrow(df) != 1L) {
-    return(NULL)
-  }
-  n_total = as.numeric(df[["n_total"]])
-  n_fe1 = as.numeric(df[["n_fe1"]])
-  sum_w = as.numeric(df[["sum_w"]])
-  if (!is.finite(n_total) || n_total < 1 || !is.finite(sum_w) || sum_w <= 0) {
-    return(NULL)
-  }
-
-  cross = matrix(0, nrow = m, ncol = m, dimnames = list(all_vars, all_vars))
-  idx = 1L
-  for (i in seq_len(m)) {
-    for (j in seq_len(i)) {
-      val = as.numeric(df[[cov_names[idx]]])
-      cross[i, j] = val
-      cross[j, i] = val
-      idx = idx + 1L
+    grp_sums = c(
+      if (is.null(w_col)) paste0(cast_dbl("COUNT(*)"), " AS __w") else "SUM(__w_in) AS __w",
+      if (is.null(w_col)) sprintf("SUM(__v%d) AS __s%d", seq_len(m), seq_len(m))
+      else sprintf("SUM(__w_in * __v%d) AS __s%d", seq_len(m), seq_len(m))
+    )
+    base_subq = paste0("SELECT ", paste(base_cols, collapse = ", "), " ", from_statement)
+    q_raw = paste0("WITH base AS (", base_subq, ") SELECT ", paste(raw_terms, collapse = ", "), " FROM base")
+    q_btw = paste0(
+      "WITH base AS (", base_subq, "), grp AS (SELECT ", paste(grp_sums, collapse = ", "),
+      " FROM base GROUP BY ", fe[1L], ") SELECT ", paste(btw_terms, collapse = ", "), " FROM grp"
+    )
+    sql = q_btw
+    df_raw = tryCatch(dbGetQuery(conn, q_raw), error = function(e) NULL)
+    df_btw = tryCatch(dbGetQuery(conn, q_btw), error = function(e) NULL)
+    if (is.null(df_raw) || is.null(df_btw) || nrow(df_raw) != 1L || nrow(df_btw) != 1L) {
+      return(NULL)
     }
+    n_total = as.numeric(df_raw[["n_total"]])
+    n_fe1 = as.numeric(df_btw[["n_fe1"]])
+    sum_w = as.numeric(df_raw[["sum_w"]])
+    if (!is.finite(n_total) || n_total < 1 || !is.finite(sum_w) || sum_w <= 0) {
+      return(NULL)
+    }
+    cross = matrix(0, nrow = m, ncol = m, dimnames = list(all_vars, all_vars))
+    for (i in seq_len(m)) {
+      for (j in seq_len(i)) {
+        val = as.numeric(df_raw[[sprintf("r_%d_%d", i, j)]]) - as.numeric(df_btw[[sprintf("b_%d_%d", i, j)]])
+        cross[i, j] = val
+        cross[j, i] = val
+      }
+    }
+    if (any(!is.finite(cross))) {
+      return(NULL)
+    }
+    sum_wy_raw = as.numeric(df_raw[["sum_wy_raw"]])
+    tss_total = as.numeric(df_raw[["r_1_1"]]) - (sum_wy_raw^2) / sum_w
   }
-  if (any(!is.finite(cross))) {
-    return(NULL)
-  }
-
-  sum_wy_raw = as.numeric(df[["sum_wy_raw"]])
-  sum_wym_sq = as.numeric(df[["sum_wym_sq"]])
-  tss_total = cross[1L, 1L] + max(0, sum_wym_sq - (sum_wy_raw^2) / sum_w)
 
   fit = fit_ols(cross, yvar, xvar_names, drop_collinear = TRUE, verbose = FALSE)
   betahat = fit[["coef"]]
@@ -398,6 +603,18 @@ execute_cell_moments_fast = function(inputs, xvars_sql, xvar_names) {
   }
   if (!is.finite(cell_cap) || cell_cap < 1L) {
     return(NULL)
+  }
+  if (identical(backend, "duckdb")) {
+    # Fast 4096-row prefix probe: putting LIMIT inside the subquery prevents
+    # DuckDB from scanning/hashing the entire table when cells do not repeat.
+    probe_sql = paste0(
+      "SELECT CAST(COUNT(*) AS BIGINT) AS g FROM (SELECT DISTINCT ", group_expr,
+      " FROM (", sql_limit(paste("SELECT", group_expr, from_statement), 4096L, backend), ") s) t"
+    )
+    g_probe = tryCatch(as.numeric(dbGetQuery(conn, probe_sql)[["g"]]), error = function(e) NA_real_)
+    if (!is.finite(g_probe) || g_probe > 2048) {
+      return(NULL)
+    }
   }
   count_sql = paste0(
     "SELECT CAST(COUNT(*) AS BIGINT) AS g FROM (",
@@ -641,6 +858,10 @@ execute_demean_strategy = function(inputs) {
   if (!is.null(fast_cells)) {
     return(fast_cells)
   }
+  fast_cpp = execute_local_hdfe_cpp(inputs, xvars_sql, xvar_names)
+  if (!is.null(fast_cpp)) {
+    return(fast_cpp)
+  }
   
   frame = build_demean_frame(inputs, xvars_sql, xvar_names)
   on.exit(frame[["cleanup"]](), add = TRUE)
@@ -681,7 +902,7 @@ execute_demean_strategy = function(inputs) {
   if (vcov_type_req == "cluster") {
     # For ssc = "nested", exclude nested FE levels from K
     if (ssc == "nested") {
-      n_params_cluster = p_kept + df_fe - nested_fe_df(inputs)
+      n_params_cluster = p_kept + df_fe - nested_fe_df(inputs, n_fe_levels = n_fe_levels)
     }
   }
   
@@ -1162,14 +1383,37 @@ execute_compress_strategy = function(inputs) {
 #' sum(G_j - 1) over nested FEs.
 #' 
 #' @keywords internal
-nested_fe_df = function(inputs, from_statement = inputs[["from_statement"]]) {
+nested_fe_df = function(inputs, from_statement = inputs[["from_statement"]], n_fe_levels = NULL) {
   env2env(inputs, environment(), c("conn", "fe", "cluster_var"))
   if (is.null(fe) || length(fe) == 0 || is.null(cluster_var)) {
     return(0L)
   }
   backend = detect_backend(conn)[["name"]]
+  sample_df = if (identical(from_statement, inputs[["from_statement"]])) inputs[["sample_df"]] else NULL
   nested_df = 0L
-  for (f in fe) {
+  for (idx in seq_along(fe)) {
+    f = fe[idx]
+    known_levels = if (!is.null(n_fe_levels) && length(n_fe_levels) >= idx && is.finite(n_fe_levels[idx])) {
+      as.numeric(n_fe_levels[idx])
+    } else {
+      NULL
+    }
+    if (identical(f, cluster_var)) {
+      n_levels = if (!is.null(known_levels)) {
+        known_levels
+      } else {
+        count_sql = glue("SELECT COUNT(DISTINCT {f}) AS n FROM (SELECT * {from_statement}) t")
+        tryCatch(as.numeric(dbGetQuery(conn, count_sql)[["n"]]), error = function(e) 0)
+      }
+      nested_df = nested_df + max(as.numeric(n_levels) - 1, 0)
+      next
+    }
+    if (!is.null(sample_df) && nrow(sample_df) > 1L && all(c(f, cluster_var) %in% names(sample_df))) {
+      sdf = sample_df[, c(f, cluster_var), drop = FALSE]
+      if (nrow(unique(sdf)) > length(unique(sdf[[f]]))) {
+        next
+      }
+    }
     # Nested iff no FE value spans more than one cluster
     nested_sql = sql_limit(
       glue(
@@ -1179,11 +1423,18 @@ nested_fe_df = function(inputs, from_statement = inputs[["from_statement"]]) {
       1,
       backend
     )
-    count_sql = glue("SELECT COUNT(DISTINCT {f}) AS n FROM (SELECT * {from_statement}) t")
     n_levels = tryCatch(
-      if (nrow(dbGetQuery(conn, nested_sql)) == 0) dbGetQuery(conn, count_sql)[["n"]] else 0L,
+      if (nrow(dbGetQuery(conn, nested_sql)) == 0) {
+        if (!is.null(known_levels)) {
+          known_levels
+        } else {
+          count_sql = glue("SELECT COUNT(DISTINCT {f}) AS n FROM (SELECT * {from_statement}) t")
+          dbGetQuery(conn, count_sql)[["n"]]
+        }
+      } else {
+        0L
+      },
       error = function(e) {
-        # Fall back to keeping the FE in K (larger, conservative SEs), but say so
         warning(
           "[dbreg] Could not check whether fixed effect '", f, "' is nested in '",
           cluster_var, "' (", conditionMessage(e), "). Treating it as not nested ",

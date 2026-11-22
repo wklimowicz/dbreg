@@ -1,0 +1,1532 @@
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC optimize("O3")
+#endif
+
+#include <R.h>
+#include <Rinternals.h>
+#include <R_ext/Rdynload.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+namespace {
+
+// Fast open-addressing hash map from uint64_t key -> int32_t dense id [0..G-1].
+struct FastIdMap {
+  std::vector<uint64_t> keys;
+  std::vector<int32_t> vals;
+  uint64_t mask = 0;
+  bool has_zero = false;
+  int32_t zero_val = -1;
+
+  explicit FastIdMap(size_t expected) {
+    size_t cap = 64;
+    while (cap < expected * 2) cap <<= 1;
+    keys.assign(cap, 0ULL);
+    vals.assign(cap, -1);
+    mask = cap - 1;
+  }
+
+  static inline uint64_t mix64(uint64_t x) {
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
+    return x ? x : 1ULL;
+  }
+
+  void grow() {
+    size_t old_cap = keys.size();
+    std::vector<uint64_t> old_keys = std::move(keys);
+    std::vector<int32_t> old_vals = std::move(vals);
+    size_t new_cap = old_cap * 2;
+    keys.assign(new_cap, 0ULL);
+    vals.assign(new_cap, -1);
+    mask = new_cap - 1;
+    for (size_t i = 0; i < old_cap; ++i) {
+      if (old_vals[i] >= 0) {
+        size_t pos = static_cast<size_t>(mix64(old_keys[i])) & mask;
+        while (vals[pos] >= 0) pos = (pos + 1) & mask;
+        keys[pos] = old_keys[i];
+        vals[pos] = old_vals[i];
+      }
+    }
+  }
+
+  inline int32_t get_or_insert(uint64_t k, int32_t& next_id) {
+    if (k == 0ULL) {
+      if (!has_zero) {
+        has_zero = true;
+        zero_val = next_id++;
+      }
+      return zero_val;
+    }
+    if (static_cast<size_t>(next_id) * 2 >= keys.size()) grow();
+    size_t pos = static_cast<size_t>(mix64(k)) & mask;
+    while (vals[pos] >= 0) {
+      if (keys[pos] == k) return vals[pos];
+      pos = (pos + 1) & mask;
+    }
+    keys[pos] = k;
+    vals[pos] = next_id;
+    return next_id++;
+  }
+};
+
+static int32_t encode_vector(SEXP vec, std::vector<int32_t>& out) {
+  size_t n = static_cast<size_t>(Rf_xlength(vec));
+  out.resize(n);
+  if (n == 0) return 0;
+
+  if (Rf_isFactor(vec)) {
+    const int* p = INTEGER(vec);
+    int32_t next_id = 0;
+    int32_t nlevels = Rf_length(Rf_getAttrib(vec, R_LevelsSymbol));
+    if (nlevels > 0 && static_cast<size_t>(nlevels) <= std::max<size_t>(n * 4, 65536)) {
+      std::vector<int32_t> remap(static_cast<size_t>(nlevels) + 1, -1);
+      for (size_t i = 0; i < n; ++i) {
+        int v = p[i];
+        int32_t id = remap[v];
+        if (id < 0) {
+          id = next_id++;
+          remap[v] = id;
+        }
+        out[i] = id;
+      }
+      return next_id;
+    }
+  }
+
+  size_t max_span = std::max<size_t>(n * 4, 65536);
+
+  if (TYPEOF(vec) == INTSXP) {
+    const int* p = INTEGER(vec);
+    int min_v = p[0], max_v = p[0];
+    for (size_t i = 1; i < n; ++i) {
+      if (p[i] < min_v) min_v = p[i];
+      if (p[i] > max_v) max_v = p[i];
+    }
+    int64_t span = static_cast<int64_t>(max_v) - static_cast<int64_t>(min_v) + 1;
+    if (span > 0 && static_cast<uint64_t>(span) <= max_span) {
+      std::vector<int32_t> remap(static_cast<size_t>(span), -1);
+      int32_t next_id = 0;
+      for (size_t i = 0; i < n; ++i) {
+        size_t idx = static_cast<size_t>(static_cast<int64_t>(p[i]) - static_cast<int64_t>(min_v));
+        int32_t id = remap[idx];
+        if (id < 0) {
+          id = next_id++;
+          remap[idx] = id;
+        }
+        out[i] = id;
+      }
+      return next_id;
+    }
+    int32_t next_id = 0;
+    FastIdMap map(std::min<size_t>(n, 65536));
+    for (size_t i = 0; i < n; ++i) {
+      uint64_t k = static_cast<uint32_t>(p[i]);
+      out[i] = map.get_or_insert(k, next_id);
+    }
+    return next_id;
+  }
+
+  if (TYPEOF(vec) == REALSXP) {
+    const double* p = REAL(vec);
+    if (Rf_inherits(vec, "integer64")) {
+      const int64_t* p64 = reinterpret_cast<const int64_t*>(p);
+      int64_t min_v = p64[0], max_v = p64[0];
+      for (size_t i = 1; i < n; ++i) {
+        if (p64[i] < min_v) min_v = p64[i];
+        if (p64[i] > max_v) max_v = p64[i];
+      }
+      uint64_t span = (max_v >= min_v) ? (static_cast<uint64_t>(max_v - min_v) + 1ULL) : (max_span + 1ULL);
+      if (span > 0 && span <= max_span) {
+        std::vector<int32_t> remap(static_cast<size_t>(span), -1);
+        int32_t next_id = 0;
+        for (size_t i = 0; i < n; ++i) {
+          size_t idx = static_cast<size_t>(p64[i] - min_v);
+          int32_t id = remap[idx];
+          if (id < 0) {
+            id = next_id++;
+            remap[idx] = id;
+          }
+          out[i] = id;
+        }
+        return next_id;
+      }
+      int32_t next_id = 0;
+      FastIdMap map(std::min<size_t>(n, 65536));
+      for (size_t i = 0; i < n; ++i) {
+        uint64_t k = static_cast<uint64_t>(p64[i]);
+        out[i] = map.get_or_insert(k, next_id);
+      }
+      return next_id;
+    }
+
+    // Check if double column contains contiguous integer IDs
+    double min_d = p[0], max_d = p[0];
+    bool all_int = true;
+    for (size_t i = 0; i < n; ++i) {
+      double v = p[i];
+      if (v < min_d) min_d = v;
+      if (v > max_d) max_d = v;
+      if (v != std::floor(v)) {
+        all_int = false;
+        break;
+      }
+    }
+    if (all_int && max_d >= min_d && (max_d - min_d) < static_cast<double>(max_span)) {
+      int64_t min_v = static_cast<int64_t>(min_d);
+      size_t span = static_cast<size_t>(static_cast<int64_t>(max_d) - min_v + 1);
+      std::vector<int32_t> remap(span, -1);
+      int32_t next_id = 0;
+      for (size_t i = 0; i < n; ++i) {
+        size_t idx = static_cast<size_t>(static_cast<int64_t>(p[i]) - min_v);
+        int32_t id = remap[idx];
+        if (id < 0) {
+          id = next_id++;
+          remap[idx] = id;
+        }
+        out[i] = id;
+      }
+      return next_id;
+    }
+
+    int32_t next_id = 0;
+    FastIdMap map(std::min<size_t>(n, 65536));
+    for (size_t i = 0; i < n; ++i) {
+      uint64_t k = 0;
+      double v = (p[i] == 0.0) ? 0.0 : p[i];
+      std::memcpy(&k, &v, sizeof(uint64_t));
+      out[i] = map.get_or_insert(k, next_id);
+    }
+    return next_id;
+  }
+
+  if (TYPEOF(vec) == STRSXP) {
+    int32_t next_id = 0;
+    FastIdMap map(std::min<size_t>(n, 65536));
+    for (size_t i = 0; i < n; ++i) {
+      uint64_t k = reinterpret_cast<uintptr_t>(STRING_ELT(vec, static_cast<R_xlen_t>(i)));
+      out[i] = map.get_or_insert(k, next_id);
+    }
+    return next_id;
+  }
+
+  Rf_error("Unsupported fixed-effect column type in C++ solver.");
+  return 0;
+}
+
+static void build_inv_weights(
+    size_t n, const std::vector<std::vector<int32_t>>& codes,
+    const std::vector<int32_t>& sizes, const double* w,
+    std::vector<std::vector<double>>& h,
+    std::vector<std::vector<double>>& inv_h) {
+  size_t K = codes.size();
+  h.resize(K);
+  inv_h.resize(K);
+  for (size_t k = 0; k < K; ++k) {
+    h[k].assign(sizes[k], 0.0);
+    inv_h[k].assign(sizes[k], 0.0);
+    const int32_t* ck = codes[k].data();
+    double* hk = h[k].data();
+    if (w) {
+      for (size_t i = 0; i < n; ++i) hk[ck[i]] += w[i];
+    } else {
+      for (size_t i = 0; i < n; ++i) hk[ck[i]] += 1.0;
+    }
+    for (int32_t g = 0; g < sizes[k]; ++g) {
+      inv_h[k][g] = (hk[g] > 0.0) ? (1.0 / hk[g]) : 0.0;
+    }
+  }
+}
+
+// One Gauss-Seidel MAP sweep over all K FEs for M columns simultaneously,
+// parallelized across the M columns with OpenMP.
+static double map_sweep(
+    size_t n, size_t M, size_t K,
+    double* Y, const double* w,
+    const std::vector<std::vector<int32_t>>& codes,
+    const std::vector<int32_t>& sizes,
+    const std::vector<std::vector<double>>& inv_h,
+    std::vector<double>& gsum,
+    int threads) {
+  double max_update = 0.0;
+  for (size_t k = 0; k < K; ++k) {
+    int32_t G = sizes[k];
+    const int32_t* ck = codes[k].data();
+    const double* ih = inv_h[k].data();
+    gsum.assign(static_cast<size_t>(G) * M, 0.0);
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(max : max_update) num_threads(std::min<int>(threads, static_cast<int>(M))) if (M > 1 && n > 4096)
+#endif
+    for (size_t m = 0; m < M; ++m) {
+      double* ym = Y + m * n;
+      double* gm = gsum.data() + m * static_cast<size_t>(G);
+      if (w) {
+        for (size_t i = 0; i < n; ++i) gm[ck[i]] += w[i] * ym[i];
+      } else {
+        for (size_t i = 0; i < n; ++i) gm[ck[i]] += ym[i];
+      }
+      double local_max = 0.0;
+      for (int32_t g = 0; g < G; ++g) {
+        gm[g] *= ih[g];
+        double a = std::abs(gm[g]);
+        if (a > local_max) local_max = a;
+      }
+      if (local_max > max_update) max_update = local_max;
+      for (size_t i = 0; i < n; ++i) ym[i] -= gm[ck[i]];
+    }
+  }
+  return max_update;
+}
+
+// Matrix-free Schur-complement PCG on the FE normal equations for K >= 2.
+// Eliminates the largest FE family `big_k` exactly and solves S * u_rest = b_rest
+// in parallel across the M columns using Block-Jacobi preconditioning.
+static bool schur_pcg_demean(
+    size_t n, size_t M, size_t K,
+    double* Y, const double* w,
+    const std::vector<std::vector<int32_t>>& codes,
+    const std::vector<int32_t>& sizes,
+    const std::vector<std::vector<double>>& h,
+    const std::vector<std::vector<double>>& inv_h,
+    double tol, int max_iter, int threads, int& out_iters) {
+  size_t big_k = 0;
+  for (size_t k = 1; k < K; ++k) {
+    if (sizes[k] > sizes[big_k]) big_k = k;
+  }
+  std::vector<size_t> rest_k;
+  std::vector<size_t> rest_off;
+  size_t G_rest = 0;
+  for (size_t k = 0; k < K; ++k) {
+    if (k != big_k) {
+      rest_k.push_back(k);
+      rest_off.push_back(G_rest);
+      G_rest += static_cast<size_t>(sizes[k]);
+    }
+  }
+  size_t G_big = static_cast<size_t>(sizes[big_k]);
+  size_t R = rest_k.size();
+  const int32_t* c_big = codes[big_k].data();
+  const double* ih_big = inv_h[big_k].data();
+
+  // Fast Path: when (R == 1 && G_rest <= 128) or (R >= 2 && G_rest <= 6000),
+  // assemble the explicit G_rest x G_rest Schur complement matrix
+  // S = (D_rest + E_rest) - C^T D_big^{-1} C in ONE pass over n rows,
+  // compress S to sparse CSR (S_p, S_j, S_x), and run PCG on the compact CSR matrix
+  // without scanning the n observations in each PCG iteration!
+  bool use_assembled_csr = (G_rest > 0 && ((R == 1 && G_rest <= 128) || (R >= 2 && G_rest <= 6000)));
+  std::vector<int32_t> S_p;
+  std::vector<int32_t> S_j;
+  std::vector<double> S_x;
+  std::vector<double> inv_d_rest(G_rest, 0.0);
+  for (size_t r = 0; r < R; ++r) {
+    std::copy(inv_h[rest_k[r]].begin(), inv_h[rest_k[r]].end(), inv_d_rest.begin() + rest_off[r]);
+  }
+
+  if (use_assembled_csr) {
+    std::vector<double> S_dense(G_rest * G_rest, 0.0);
+    // 1. Diagonal block D_rest
+    for (size_t r = 0; r < R; ++r) {
+      size_t off = rest_off[r];
+      int32_t Gr = sizes[rest_k[r]];
+      const double* hr = h[rest_k[r]].data();
+      for (int32_t g = 0; g < Gr; ++g) {
+        size_t u = off + static_cast<size_t>(g);
+        S_dense[u * G_rest + u] = hr[g];
+      }
+    }
+    // 2. Off-diagonal block E_rest (when R >= 2)
+    if (R >= 2) {
+      for (size_t i = 0; i < n; ++i) {
+        double wi = w ? w[i] : 1.0;
+        for (size_t r1 = 0; r1 < R; ++r1) {
+          size_t u1 = rest_off[r1] + static_cast<size_t>(codes[rest_k[r1]][i]);
+          for (size_t r2 = r1 + 1; r2 < R; ++r2) {
+            size_t u2 = rest_off[r2] + static_cast<size_t>(codes[rest_k[r2]][i]);
+            S_dense[u1 * G_rest + u2] += wi;
+            S_dense[u2 * G_rest + u1] += wi;
+          }
+        }
+      }
+    }
+    // 3. Group observations by c_big[i] in 1 counting-sort pass to accumulate -C^T D_big^{-1} C
+    std::vector<int32_t> head(G_big + 1, 0);
+    for (size_t i = 0; i < n; ++i) head[c_big[i] + 1]++;
+    for (size_t g = 0; g < G_big; ++g) head[g + 1] += head[g];
+    std::vector<int32_t> cursor = head;
+    std::vector<int32_t> obs_by_big(n);
+    for (size_t i = 0; i < n; ++i) {
+      obs_by_big[cursor[c_big[i]]++] = static_cast<int32_t>(i);
+    }
+
+    std::vector<double> acc(G_rest, 0.0);
+    std::vector<int32_t> touched;
+    touched.reserve(std::min<size_t>(G_rest, 256));
+
+    for (size_t g = 0; g < G_big; ++g) {
+      int32_t start = head[g];
+      int32_t end = head[g + 1];
+      int32_t dg = end - start;
+      double ih = ih_big[g];
+      if (dg <= 0 || ih <= 0.0) continue;
+
+      if (R == 1 && dg <= 16) {
+        const int32_t* c0 = codes[rest_k[0]].data();
+        for (int32_t a = start; a < end; ++a) {
+          int32_t ia = obs_by_big[a];
+          size_t ua = static_cast<size_t>(c0[ia]);
+          double wa = (w ? w[ia] : 1.0) * ih;
+          for (int32_t b = start; b <= a; ++b) {
+            int32_t ib = obs_by_big[b];
+            size_t ub = static_cast<size_t>(c0[ib]);
+            double wb = w ? w[ib] : 1.0;
+            double prod = wa * wb;
+            S_dense[ua * G_rest + ub] -= prod;
+            if (a != b) S_dense[ub * G_rest + ua] -= prod;
+          }
+        }
+      } else {
+        touched.clear();
+        for (int32_t a = start; a < end; ++a) {
+          int32_t ia = obs_by_big[a];
+          double wa = w ? w[ia] : 1.0;
+          for (size_t r = 0; r < R; ++r) {
+            int32_t u = static_cast<int32_t>(rest_off[r]) + codes[rest_k[r]][ia];
+            if (acc[u] == 0.0) touched.push_back(u);
+            acc[u] += wa;
+          }
+        }
+        size_t nt = touched.size();
+        for (size_t a = 0; a < nt; ++a) {
+          int32_t ua = touched[a];
+          double va = acc[ua] * ih;
+          double* row_ua = S_dense.data() + static_cast<size_t>(ua) * G_rest;
+          for (size_t b = 0; b <= a; ++b) {
+            int32_t ub = touched[b];
+            double prod = va * acc[ub];
+            row_ua[ub] -= prod;
+            if (a != b) S_dense[static_cast<size_t>(ub) * G_rest + static_cast<size_t>(ua)] -= prod;
+          }
+        }
+        for (size_t a = 0; a < nt; ++a) acc[touched[a]] = 0.0;
+      }
+    }
+
+    // 4. Compress S_dense into CSR (S_p, S_j, S_x) and update preconditioner to exact Schur diagonal
+    S_p.assign(G_rest + 1, 0);
+    for (size_t u = 0; u < G_rest; ++u) {
+      double d_uu = S_dense[u * G_rest + u];
+      if (d_uu > 1e-12) inv_d_rest[u] = 1.0 / d_uu;
+      const double* row_u = S_dense.data() + u * G_rest;
+      for (size_t v = 0; v < G_rest; ++v) {
+        if (std::abs(row_u[v]) > 1e-14) {
+          S_j.push_back(static_cast<int32_t>(v));
+          S_x.push_back(row_u[v]);
+        }
+      }
+      S_p[u + 1] = static_cast<int32_t>(S_j.size());
+    }
+  }
+
+  double target_sq = tol * tol;
+  int max_it_used = 0;
+  int all_converged = 1;
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(max : max_it_used) reduction(&& : all_converged) num_threads(std::min<int>(threads, static_cast<int>(M))) if (M > 1 && n > 4096)
+#endif
+  for (size_t m = 0; m < M; ++m) {
+    double* ym = Y + m * n;
+    std::vector<double> b_big(G_big, 0.0);
+    std::vector<double> b_rest(G_rest, 0.0);
+    std::vector<double> v_big(G_big, 0.0);
+
+    if (w) {
+      for (size_t i = 0; i < n; ++i) b_big[c_big[i]] += w[i] * ym[i];
+    } else {
+      for (size_t i = 0; i < n; ++i) b_big[c_big[i]] += ym[i];
+    }
+    for (size_t r = 0; r < R; ++r) {
+      const int32_t* cr = codes[rest_k[r]].data();
+      double* brm = b_rest.data() + rest_off[r];
+      if (w) {
+        for (size_t i = 0; i < n; ++i) brm[cr[i]] += w[i] * ym[i];
+      } else {
+        for (size_t i = 0; i < n; ++i) brm[cr[i]] += ym[i];
+      }
+    }
+
+    for (size_t g = 0; g < G_big; ++g) v_big[g] = b_big[g] * ih_big[g];
+
+    std::vector<double> r_vec = b_rest;
+    for (size_t r = 0; r < R; ++r) {
+      const int32_t* cr = codes[rest_k[r]].data();
+      double* rm = r_vec.data() + rest_off[r];
+      if (w) {
+        for (size_t i = 0; i < n; ++i) rm[cr[i]] -= w[i] * v_big[c_big[i]];
+      } else {
+        for (size_t i = 0; i < n; ++i) rm[cr[i]] -= v_big[c_big[i]];
+      }
+    }
+
+    std::vector<double> u_rest(G_rest, 0.0);
+    std::vector<double> z_vec(G_rest, 0.0);
+    std::vector<double> p_vec(G_rest, 0.0);
+    std::vector<double> Ap_vec(G_rest, 0.0);
+    std::vector<double> row_sum(R > 1 ? n : 0, 0.0);
+
+    double rz_old = 0.0, s_n = 0.0;
+    for (size_t g = 0; g < G_rest; ++g) {
+      double rv = r_vec[g];
+      double zv = rv * inv_d_rest[g];
+      z_vec[g] = zv;
+      p_vec[g] = zv;
+      rz_old += rv * zv;
+      s_n += rv * zv;
+    }
+    double rhs_norm_sq = std::max(s_n, 1e-30);
+    bool col_conv = false;
+
+    for (int it = 1; it <= max_iter; ++it) {
+      if (rz_old <= target_sq * rhs_norm_sq) {
+        col_conv = true;
+        break;
+      }
+      if (it > max_it_used) max_it_used = it;
+
+      std::fill(Ap_vec.begin(), Ap_vec.end(), 0.0);
+
+      if (use_assembled_csr) {
+        for (size_t u = 0; u < G_rest; ++u) {
+          double s = 0.0;
+          for (int32_t idx = S_p[u]; idx < S_p[u + 1]; ++idx) {
+            s += S_x[idx] * p_vec[S_j[idx]];
+          }
+          Ap_vec[u] = s;
+        }
+      } else if (R == 1) {
+        std::fill(v_big.begin(), v_big.end(), 0.0);
+        const int32_t* c0 = codes[rest_k[0]].data();
+        if (w) {
+          for (size_t i = 0; i < n; ++i) v_big[c_big[i]] += w[i] * p_vec[c0[i]];
+        } else {
+          for (size_t i = 0; i < n; ++i) v_big[c_big[i]] += p_vec[c0[i]];
+        }
+        for (size_t g = 0; g < G_big; ++g) v_big[g] *= ih_big[g];
+        const double* hr = h[rest_k[0]].data();
+        for (size_t g = 0; g < G_rest; ++g) Ap_vec[g] = hr[g] * p_vec[g];
+        if (w) {
+          for (size_t i = 0; i < n; ++i) Ap_vec[c0[i]] -= w[i] * v_big[c_big[i]];
+        } else {
+          for (size_t i = 0; i < n; ++i) Ap_vec[c0[i]] -= v_big[c_big[i]];
+        }
+      } else {
+        std::fill(v_big.begin(), v_big.end(), 0.0);
+        std::fill(row_sum.begin(), row_sum.end(), 0.0);
+        for (size_t r = 0; r < R; ++r) {
+          const int32_t* cr = codes[rest_k[r]].data();
+          const double* pr = p_vec.data() + rest_off[r];
+          for (size_t i = 0; i < n; ++i) row_sum[i] += pr[cr[i]];
+        }
+        if (w) {
+          for (size_t i = 0; i < n; ++i) v_big[c_big[i]] += w[i] * row_sum[i];
+        } else {
+          for (size_t i = 0; i < n; ++i) v_big[c_big[i]] += row_sum[i];
+        }
+        for (size_t g = 0; g < G_big; ++g) v_big[g] *= ih_big[g];
+        if (w) {
+          for (size_t i = 0; i < n; ++i) row_sum[i] = w[i] * (row_sum[i] - v_big[c_big[i]]);
+        } else {
+          for (size_t i = 0; i < n; ++i) row_sum[i] -= v_big[c_big[i]];
+        }
+        for (size_t r = 0; r < R; ++r) {
+          const int32_t* cr = codes[rest_k[r]].data();
+          double* apr = Ap_vec.data() + rest_off[r];
+          for (size_t i = 0; i < n; ++i) apr[cr[i]] += row_sum[i];
+        }
+      }
+
+      double pAp = 0.0;
+      for (size_t g = 0; g < G_rest; ++g) pAp += p_vec[g] * Ap_vec[g];
+      if (pAp <= 0.0) {
+        col_conv = true;
+        break;
+      }
+      double alpha = rz_old / pAp;
+      double rz_new = 0.0;
+      for (size_t g = 0; g < G_rest; ++g) {
+        u_rest[g] += alpha * p_vec[g];
+        r_vec[g] -= alpha * Ap_vec[g];
+        double zv = r_vec[g] * inv_d_rest[g];
+        z_vec[g] = zv;
+        rz_new += r_vec[g] * zv;
+      }
+      double beta_cg = rz_new / rz_old;
+      for (size_t g = 0; g < G_rest; ++g) {
+        p_vec[g] = z_vec[g] + beta_cg * p_vec[g];
+      }
+      rz_old = rz_new;
+      if (rz_old <= target_sq * rhs_norm_sq) {
+        col_conv = true;
+        break;
+      }
+    }
+
+    if (!col_conv) all_converged = 0;
+
+    // Recover u_big = D_big^{-1} (b_big - C u_rest) and subtract from ym
+    std::copy(b_big.begin(), b_big.end(), v_big.begin());
+    for (size_t r = 0; r < R; ++r) {
+      const int32_t* cr = codes[rest_k[r]].data();
+      const double* ur = u_rest.data() + rest_off[r];
+      if (w) {
+        for (size_t i = 0; i < n; ++i) v_big[c_big[i]] -= w[i] * ur[cr[i]];
+      } else {
+        for (size_t i = 0; i < n; ++i) v_big[c_big[i]] -= ur[cr[i]];
+      }
+    }
+    for (size_t g = 0; g < G_big; ++g) v_big[g] *= ih_big[g];
+    for (size_t i = 0; i < n; ++i) ym[i] -= v_big[c_big[i]];
+    for (size_t r = 0; r < R; ++r) {
+      const int32_t* cr = codes[rest_k[r]].data();
+      const double* ur = u_rest.data() + rest_off[r];
+      for (size_t i = 0; i < n; ++i) ym[i] -= ur[cr[i]];
+    }
+  }
+
+  out_iters = max_it_used;
+  return all_converged != 0;
+}
+
+static bool demean_matrix_inplace(
+    size_t n, size_t M, size_t K,
+    double* Y, const double* w_ptr,
+    const std::vector<std::vector<int32_t>>& codes,
+    const std::vector<int32_t>& sizes,
+    const std::vector<std::vector<double>>& h,
+    const std::vector<std::vector<double>>& inv_h,
+    double tol, int max_iter, int threads, int& iters) {
+  iters = 0;
+  if (K == 0) return true;
+  if (K == 1) {
+    std::vector<double> gsum;
+    map_sweep(n, M, K, Y, w_ptr, codes, sizes, inv_h, gsum, threads);
+    iters = 1;
+    return true;
+  }
+  std::vector<double> gsum;
+  double prev_upd = 0.0;
+  for (int it = 1; it <= std::min(3, max_iter); ++it) {
+    iters = it;
+    double upd = map_sweep(n, M, K, Y, w_ptr, codes, sizes, inv_h, gsum, threads);
+    if (upd <= tol) {
+      return true;
+    }
+    if (it >= 2 && prev_upd > 0.0 && upd > 0.20 * prev_upd) {
+      break;
+    }
+    prev_upd = upd;
+  }
+  int pcg_iters = 0;
+  bool conv = schur_pcg_demean(n, M, K, Y, w_ptr, codes, sizes, h, inv_h,
+                               tol, max_iter, threads, pcg_iters);
+  iters += pcg_iters;
+  return conv;
+}
+
+// Solve dense symmetric positive-definite / semi-definite P x P system via pivoted Cholesky / Gaussian elimination
+static bool solve_small_sym(int P, const std::vector<double>& A_in, const std::vector<double>& b_in,
+                            std::vector<double>& x_out, std::vector<double>& Ainv_out,
+                            std::vector<int>& kept_out, double tol = 1e-10) {
+  kept_out.clear();
+  std::vector<double> L(static_cast<size_t>(P * P), 0.0);
+  std::vector<double> d_orig(static_cast<size_t>(P), 0.0);
+  for (int i = 0; i < P; ++i) d_orig[i] = A_in[i + i * P];
+
+  std::vector<int> piv(static_cast<size_t>(P));
+  for (int i = 0; i < P; ++i) piv[i] = i;
+
+  std::vector<double> A = A_in;
+  int rank = 0;
+  for (int k = 0; k < P; ++k) {
+    int best = k;
+    double best_val = -1.0;
+    for (int i = k; i < P; ++i) {
+      int orig_i = piv[i];
+      double scale = (d_orig[orig_i] > 0.0) ? (A[orig_i + orig_i * P] / d_orig[orig_i]) : 0.0;
+      if (scale > best_val) {
+        best_val = scale;
+        best = i;
+      }
+    }
+    if (best_val <= tol || A[piv[best] + piv[best] * P] <= 0.0) {
+      break;
+    }
+    std::swap(piv[k], piv[best]);
+    int pk = piv[k];
+    double lkk = std::sqrt(A[pk + pk * P]);
+    L[k + k * P] = lkk;
+    for (int i = k + 1; i < P; ++i) {
+      int pi = piv[i];
+      double lik = A[pi + pk * P] / lkk;
+      L[i + k * P] = lik;
+      for (int j = k + 1; j <= i; ++j) {
+        int pj = piv[j];
+        A[pi + pj * P] -= lik * L[j + k * P];
+        A[pj + pi * P] = A[pi + pj * P];
+      }
+    }
+    rank++;
+  }
+
+  x_out.assign(static_cast<size_t>(P), 0.0);
+  Ainv_out.assign(static_cast<size_t>(rank * rank), 0.0);
+  if (rank == 0) return false;
+
+  kept_out.assign(piv.begin(), piv.begin() + rank);
+  // Solve L * y = b_piv, then L^T * z = y
+  std::vector<double> y(static_cast<size_t>(rank), 0.0);
+  for (int i = 0; i < rank; ++i) {
+    double s = b_in[kept_out[i]];
+    for (int j = 0; j < i; ++j) s -= L[i + j * P] * y[j];
+    y[i] = s / L[i + i * P];
+  }
+  std::vector<double> z(static_cast<size_t>(rank), 0.0);
+  for (int i = rank - 1; i >= 0; --i) {
+    double s = y[i];
+    for (int j = i + 1; j < rank; ++j) s -= L[j + i * P] * z[j];
+    z[i] = s / L[i + i * P];
+    x_out[kept_out[i]] = z[i];
+  }
+
+  // Compute Ainv_out = (L L^T)^{-1} on the kept block
+  for (int col = 0; col < rank; ++col) {
+    std::fill(y.begin(), y.end(), 0.0);
+    for (int i = col; i < rank; ++i) {
+      double s = (i == col) ? 1.0 : 0.0;
+      for (int j = col; j < i; ++j) s -= L[i + j * P] * y[j];
+      y[i] = s / L[i + i * P];
+    }
+    for (int i = rank - 1; i >= 0; --i) {
+      double s = y[i];
+      for (int j = i + 1; j < rank; ++j) s -= L[j + i * P] * Ainv_out[j + col * rank];
+      Ainv_out[i + col * rank] = s / L[i + i * P];
+    }
+  }
+  return true;
+}
+
+struct DemeanState {
+  size_t n;
+  size_t M;
+  std::vector<double> Y;
+  std::vector<double> w;
+  bool has_w;
+  std::vector<int32_t> cl_codes;
+  int32_t n_cl;
+};
+
+static void finalize_state(SEXP ptr) {
+  auto* st = static_cast<DemeanState*>(R_ExternalPtrAddr(ptr));
+  delete st;
+  R_ClearExternalPtr(ptr);
+}
+
+}  // namespace
+
+extern "C" {
+
+SEXP dbreg_fe_demean_cpp(SEXP yx_list, SEXP fe_list, SEXP w_sexp, SEXP cl_sexp,
+                         SEXP tol_sexp, SEXP max_iter_sexp, SEXP threads_sexp) {
+  size_t M = static_cast<size_t>(Rf_length(yx_list));
+  size_t K = static_cast<size_t>(Rf_length(fe_list));
+  size_t n = static_cast<size_t>(Rf_xlength(VECTOR_ELT(yx_list, 0)));
+  double tol = Rf_asReal(tol_sexp);
+  int max_iter = Rf_asInteger(max_iter_sexp);
+  int threads = std::max(1, Rf_asInteger(threads_sexp));
+
+  auto* st = new DemeanState();
+  st->n = n;
+  st->M = M;
+  st->Y.resize(n * M);
+  for (size_t m = 0; m < M; ++m) {
+    SEXP col = VECTOR_ELT(yx_list, static_cast<R_xlen_t>(m));
+    if (TYPEOF(col) == REALSXP) {
+      std::memcpy(st->Y.data() + m * n, REAL(col), n * sizeof(double));
+    } else if (TYPEOF(col) == INTSXP) {
+      const int* p = INTEGER(col);
+      double* dst = st->Y.data() + m * n;
+      for (size_t i = 0; i < n; ++i) dst[i] = static_cast<double>(p[i]);
+    } else {
+      delete st;
+      Rf_error("Outcome and regressor columns must be numeric.");
+    }
+  }
+
+  st->has_w = !Rf_isNull(w_sexp);
+  const double* w_ptr = nullptr;
+  if (st->has_w) {
+    st->w.resize(n);
+    if (TYPEOF(w_sexp) == REALSXP) {
+      std::memcpy(st->w.data(), REAL(w_sexp), n * sizeof(double));
+    } else {
+      const int* p = INTEGER(w_sexp);
+      for (size_t i = 0; i < n; ++i) st->w[i] = static_cast<double>(p[i]);
+    }
+    w_ptr = st->w.data();
+  }
+
+  st->n_cl = 0;
+  if (!Rf_isNull(cl_sexp)) {
+    st->n_cl = encode_vector(cl_sexp, st->cl_codes);
+  }
+
+  std::vector<std::vector<int32_t>> codes(K);
+  std::vector<int32_t> sizes(K);
+  for (size_t k = 0; k < K; ++k) {
+    sizes[k] = encode_vector(VECTOR_ELT(fe_list, static_cast<R_xlen_t>(k)), codes[k]);
+  }
+
+  // Exact O(n) nested FE degree-of-freedom calculation when clustered
+  int32_t nested_df = 0;
+  if (st->n_cl > 0) {
+    const int32_t* cl = st->cl_codes.data();
+    for (size_t k = 0; k < K; ++k) {
+      int32_t G = sizes[k];
+      std::vector<int32_t> fe_cl(static_cast<size_t>(G), -1);
+      const int32_t* ck = codes[k].data();
+      bool is_nested = true;
+      for (size_t i = 0; i < n; ++i) {
+        int32_t g = ck[i];
+        int32_t c = cl[i];
+        int32_t prev = fe_cl[g];
+        if (prev < 0) {
+          fe_cl[g] = c;
+        } else if (prev != c) {
+          is_nested = false;
+          break;
+        }
+      }
+      if (is_nested && G > 1) {
+        nested_df += (G - 1);
+      }
+    }
+  }
+
+  std::vector<std::vector<double>> h, inv_h;
+  build_inv_weights(n, codes, sizes, w_ptr, h, inv_h);
+
+  double sum_w = static_cast<double>(n);
+  if (w_ptr) {
+    sum_w = 0.0;
+    for (size_t i = 0; i < n; ++i) sum_w += w_ptr[i];
+  }
+  double tss = 0.0;
+  std::vector<double> orig_ss(M, 0.0);
+  if (sum_w > 0.0) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(std::min<int>(threads, static_cast<int>(M))) if (M > 1 && n > 8192)
+#endif
+    for (size_t m = 0; m < M; ++m) {
+      double* ym = st->Y.data() + m * n;
+      double s = 0.0;
+      if (w_ptr) {
+        for (size_t i = 0; i < n; ++i) s += w_ptr[i] * ym[i];
+      } else {
+        for (size_t i = 0; i < n; ++i) s += ym[i];
+      }
+      double mu = s / sum_w;
+      double ss = 0.0;
+      if (w_ptr) {
+        for (size_t i = 0; i < n; ++i) {
+          double d = ym[i] - mu;
+          ss += w_ptr[i] * d * d;
+        }
+      } else {
+        for (size_t i = 0; i < n; ++i) {
+          double d = ym[i] - mu;
+          ss += d * d;
+        }
+      }
+      orig_ss[m] = ss;
+      if (m == 0) tss = ss;
+      // Only pre-center by global mean when column has a large offset relative to its SD
+      if (ss > 0.0 && std::abs(mu) > 1e3 * std::sqrt(ss / sum_w)) {
+        for (size_t i = 0; i < n; ++i) ym[i] -= mu;
+      }
+    }
+  }
+
+  int iters = 0;
+  bool converged = demean_matrix_inplace(n, M, K, st->Y.data(), w_ptr, codes, sizes, h, inv_h,
+                                         tol, max_iter, threads, iters);
+
+  // Compute cross = Y^T W Y
+  SEXP cross_sexp = PROTECT(Rf_allocMatrix(REALSXP, static_cast<int>(M), static_cast<int>(M)));
+  double* cross = REAL(cross_sexp);
+  std::fill(cross, cross + M * M, 0.0);
+  for (size_t a = 0; a < M; ++a) {
+    const double* ya = st->Y.data() + a * n;
+    for (size_t b = 0; b <= a; ++b) {
+      const double* yb = st->Y.data() + b * n;
+      double acc = 0.0;
+      if (w_ptr) {
+#ifdef _OPENMP
+#pragma omp parallel for reduction(+ : acc) num_threads(threads) if (n > 50000)
+#endif
+        for (size_t i = 0; i < n; ++i) acc += w_ptr[i] * ya[i] * yb[i];
+      } else {
+#ifdef _OPENMP
+#pragma omp parallel for reduction(+ : acc) num_threads(threads) if (n > 50000)
+#endif
+        for (size_t i = 0; i < n; ++i) acc += ya[i] * yb[i];
+      }
+      cross[a + b * M] = acc;
+      cross[b + a * M] = acc;
+    }
+  }
+  // Zero out regressor columns absorbed by the fixed effects so scale-relative QR drops them
+  for (size_t m = 1; m < M; ++m) {
+    if (cross[m + m * M] <= 1e-12 * std::max(orig_ss[m], 1e-30)) {
+      for (size_t k = 0; k < M; ++k) {
+        cross[m + k * M] = 0.0;
+        cross[k + m * M] = 0.0;
+      }
+    }
+  }
+
+  SEXP levels_sexp = PROTECT(Rf_allocVector(REALSXP, static_cast<R_xlen_t>(K)));
+  for (size_t k = 0; k < K; ++k) REAL(levels_sexp)[k] = static_cast<double>(sizes[k]);
+
+  SEXP state_ptr = PROTECT(R_MakeExternalPtr(st, R_NilValue, R_NilValue));
+  R_RegisterCFinalizerEx(state_ptr, finalize_state, TRUE);
+
+  SEXP out = PROTECT(Rf_allocVector(VECSXP, 8));
+  SEXP names = PROTECT(Rf_allocVector(STRSXP, 8));
+  SET_STRING_ELT(names, 0, Rf_mkChar("cross"));
+  SET_STRING_ELT(names, 1, Rf_mkChar("n_fe_levels"));
+  SET_STRING_ELT(names, 2, Rf_mkChar("iterations"));
+  SET_STRING_ELT(names, 3, Rf_mkChar("converged"));
+  SET_STRING_ELT(names, 4, Rf_mkChar("n_clusters"));
+  SET_STRING_ELT(names, 5, Rf_mkChar("tss"));
+  SET_STRING_ELT(names, 6, Rf_mkChar("state"));
+  SET_STRING_ELT(names, 7, Rf_mkChar("nested_df"));
+  Rf_setAttrib(out, R_NamesSymbol, names);
+  SET_VECTOR_ELT(out, 0, cross_sexp);
+  SET_VECTOR_ELT(out, 1, levels_sexp);
+  SET_VECTOR_ELT(out, 2, Rf_ScalarInteger(iters));
+  SET_VECTOR_ELT(out, 3, Rf_ScalarLogical(converged));
+  SET_VECTOR_ELT(out, 4, Rf_ScalarInteger(st->n_cl));
+  SET_VECTOR_ELT(out, 5, Rf_ScalarReal(tss));
+  SET_VECTOR_ELT(out, 6, state_ptr);
+  SET_VECTOR_ELT(out, 7, Rf_ScalarInteger(nested_df));
+
+  UNPROTECT(5);
+  return out;
+}
+
+SEXP dbreg_fe_meat_cpp(SEXP state_ptr, SEXP kept_idx_sexp, SEXP beta_sexp, SEXP is_cluster_sexp) {
+  auto* st = static_cast<DemeanState*>(R_ExternalPtrAddr(state_ptr));
+  if (!st) Rf_error("DemeanState has already been released.");
+  size_t n = st->n;
+  size_t P = static_cast<size_t>(Rf_length(kept_idx_sexp));
+  const int* kept = INTEGER(kept_idx_sexp);
+  const double* beta = REAL(beta_sexp);
+  bool is_cluster = Rf_asLogical(is_cluster_sexp);
+  const double* w_ptr = st->has_w ? st->w.data() : nullptr;
+  const double* y = st->Y.data();
+
+  std::vector<double> resid(n);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (n > 32768)
+#endif
+  for (size_t i = 0; i < n; ++i) {
+    double yhat = 0.0;
+    for (size_t j = 0; j < P; ++j) {
+      yhat += st->Y[static_cast<size_t>(kept[j] - 1) * n + i] * beta[j];
+    }
+    resid[i] = y[i] - yhat;
+  }
+
+  SEXP meat_sexp = PROTECT(Rf_allocMatrix(REALSXP, static_cast<int>(P), static_cast<int>(P)));
+  double* meat = REAL(meat_sexp);
+  std::fill(meat, meat + P * P, 0.0);
+
+  if (!is_cluster) {
+    for (size_t a = 0; a < P; ++a) {
+      const double* xa = st->Y.data() + static_cast<size_t>(kept[a] - 1) * n;
+      for (size_t b = 0; b <= a; ++b) {
+        const double* xb = st->Y.data() + static_cast<size_t>(kept[b] - 1) * n;
+        double acc = 0.0;
+        if (w_ptr) {
+#ifdef _OPENMP
+#pragma omp parallel for reduction(+ : acc) if (n > 32768)
+#endif
+          for (size_t i = 0; i < n; ++i) {
+            double we = w_ptr[i] * resid[i];
+            acc += we * we * xa[i] * xb[i];
+          }
+        } else {
+#ifdef _OPENMP
+#pragma omp parallel for reduction(+ : acc) if (n > 32768)
+#endif
+          for (size_t i = 0; i < n; ++i) {
+            double e = resid[i];
+            acc += e * e * xa[i] * xb[i];
+          }
+        }
+        meat[a + b * P] = acc;
+        meat[b + a * P] = acc;
+      }
+    }
+  } else {
+    size_t G = static_cast<size_t>(st->n_cl);
+    std::vector<double> scores(G * P, 0.0);
+    const int32_t* cl = st->cl_codes.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (P > 1 && n > 16384)
+#endif
+    for (size_t j = 0; j < P; ++j) {
+      const double* xj = st->Y.data() + static_cast<size_t>(kept[j] - 1) * n;
+      double* sj = scores.data() + j * G;
+      if (w_ptr) {
+        for (size_t i = 0; i < n; ++i) sj[cl[i]] += w_ptr[i] * resid[i] * xj[i];
+      } else {
+        for (size_t i = 0; i < n; ++i) sj[cl[i]] += resid[i] * xj[i];
+      }
+    }
+    for (size_t a = 0; a < P; ++a) {
+      const double* sa = scores.data() + a * G;
+      for (size_t b = 0; b <= a; ++b) {
+        const double* sb = scores.data() + b * G;
+        double acc = 0.0;
+        for (size_t g = 0; g < G; ++g) acc += sa[g] * sb[g];
+        meat[a + b * P] = acc;
+        meat[b + a * P] = acc;
+      }
+    }
+  }
+
+  UNPROTECT(1);
+  return meat_sexp;
+}
+
+// Fast C++17 / OpenMP HDFE-IRLS solver for dbglm() (Poisson, Binomial, Gaussian)
+// Supports both row-level data and pre-compressed cell sufficient statistics (w = cell weight, y = cell mean response).
+SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp,
+                             SEXP offset_sexp, SEXP cl_sexp, SEXP family_sexp,
+                             SEXP vcov_sexp, SEXP tol_sexp, SEXP max_iter_sexp,
+                             SEXP threads_sexp, SEXP fixef_rm_sexp) {
+  size_t n = static_cast<size_t>(Rf_xlength(y_sexp));
+  size_t P = static_cast<size_t>(Rf_length(x_list));
+  size_t K = static_cast<size_t>(Rf_length(fe_list));
+  int family_code = Rf_asInteger(family_sexp); // 1 = poisson(log), 2 = binomial(logit), 3 = gaussian(id)
+  int vcov_code = Rf_asInteger(vcov_sexp);     // 0 = iid, 1 = hc1, 2 = cluster
+  double tol = Rf_asReal(tol_sexp);
+  int max_iter = Rf_asInteger(max_iter_sexp);
+  int threads = std::max(1, Rf_asInteger(threads_sexp));
+  bool fixef_rm_perfect = Rf_asLogical(fixef_rm_sexp);
+
+  std::vector<double> y_in(n);
+  if (TYPEOF(y_sexp) == REALSXP) {
+    std::memcpy(y_in.data(), REAL(y_sexp), n * sizeof(double));
+  } else {
+    const int* p = INTEGER(y_sexp);
+    for (size_t i = 0; i < n; ++i) y_in[i] = static_cast<double>(p[i]);
+  }
+
+  std::vector<double> w_prior(n, 1.0);
+  if (!Rf_isNull(w_sexp)) {
+    if (TYPEOF(w_sexp) == REALSXP) {
+      std::memcpy(w_prior.data(), REAL(w_sexp), n * sizeof(double));
+    } else {
+      const int* p = INTEGER(w_sexp);
+      for (size_t i = 0; i < n; ++i) w_prior[i] = static_cast<double>(p[i]);
+    }
+  }
+
+  std::vector<double> off_in(n, 0.0);
+  if (!Rf_isNull(offset_sexp)) {
+    if (TYPEOF(offset_sexp) == REALSXP) {
+      std::memcpy(off_in.data(), REAL(offset_sexp), n * sizeof(double));
+    } else {
+      const int* p = INTEGER(offset_sexp);
+      for (size_t i = 0; i < n; ++i) off_in[i] = static_cast<double>(p[i]);
+    }
+  }
+
+  std::vector<double> X_in(n * P);
+  for (size_t j = 0; j < P; ++j) {
+    SEXP col = VECTOR_ELT(x_list, static_cast<R_xlen_t>(j));
+    if (TYPEOF(col) == REALSXP) {
+      std::memcpy(X_in.data() + j * n, REAL(col), n * sizeof(double));
+    } else {
+      const int* p = INTEGER(col);
+      double* dst = X_in.data() + j * n;
+      for (size_t i = 0; i < n; ++i) dst[i] = static_cast<double>(p[i]);
+    }
+  }
+
+  std::vector<std::vector<int32_t>> raw_codes(K);
+  std::vector<int32_t> raw_sizes(K);
+  for (size_t k = 0; k < K; ++k) {
+    raw_sizes[k] = encode_vector(VECTOR_ELT(fe_list, static_cast<R_xlen_t>(k)), raw_codes[k]);
+  }
+
+  std::vector<int32_t> raw_cl;
+  if (!Rf_isNull(cl_sexp)) {
+    encode_vector(cl_sexp, raw_cl);
+  }
+
+  // Optional separation / perfect-fit trimming for Poisson/Binomial with FEs
+  std::vector<uint8_t> keep_row(n, 1);
+  if (fixef_rm_perfect && K > 0 && (family_code == 1 || family_code == 2)) {
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (size_t k = 0; k < K; ++k) {
+        int32_t G = raw_sizes[k];
+        std::vector<double> g_wy(static_cast<size_t>(G), 0.0);
+        std::vector<double> g_w(static_cast<size_t>(G), 0.0);
+        const int32_t* ck = raw_codes[k].data();
+        for (size_t i = 0; i < n; ++i) {
+          if (!keep_row[i]) continue;
+          g_wy[ck[i]] += w_prior[i] * y_in[i];
+          g_w[ck[i]] += w_prior[i];
+        }
+        for (size_t i = 0; i < n; ++i) {
+          if (!keep_row[i]) continue;
+          int32_t g = ck[i];
+          bool drop = (g_w[g] <= 0.0) || (g_wy[g] <= 0.0) ||
+                      (family_code == 2 && g_wy[g] >= g_w[g]);
+          if (drop) {
+            keep_row[i] = 0;
+            changed = true;
+          }
+        }
+      }
+    }
+  }
+
+  // Compact active observations if any were dropped
+  std::vector<size_t> active_idx;
+  active_idx.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    if (keep_row[i] && w_prior[i] > 0.0) active_idx.push_back(i);
+  }
+  size_t na = active_idx.size();
+  if (na == 0) Rf_error("No active observations remaining after filtering.");
+
+  std::vector<double> y(na), w(na), offset(na);
+  std::vector<double> X(na * P);
+  for (size_t i = 0; i < na; ++i) {
+    size_t src = active_idx[i];
+    y[i] = y_in[src];
+    w[i] = w_prior[src];
+    offset[i] = off_in[src];
+  }
+  for (size_t j = 0; j < P; ++j) {
+    const double* src_col = X_in.data() + j * n;
+    double* dst_col = X.data() + j * na;
+    for (size_t i = 0; i < na; ++i) dst_col[i] = src_col[active_idx[i]];
+  }
+
+  std::vector<std::vector<int32_t>> codes(K);
+  std::vector<int32_t> sizes(K, 0);
+  for (size_t k = 0; k < K; ++k) {
+    codes[k].resize(na);
+    std::vector<int32_t> remap(static_cast<size_t>(raw_sizes[k]), -1);
+    int32_t next_id = 0;
+    const int32_t* ck = raw_codes[k].data();
+    for (size_t i = 0; i < na; ++i) {
+      int32_t old_g = ck[active_idx[i]];
+      int32_t id = remap[old_g];
+      if (id < 0) {
+        id = next_id++;
+        remap[old_g] = id;
+      }
+      codes[k][i] = id;
+    }
+    sizes[k] = next_id;
+  }
+
+  std::vector<int32_t> cl_codes;
+  int32_t n_cl = 0;
+  int32_t nested_df = 0;
+  if (!raw_cl.empty()) {
+    cl_codes.resize(na);
+    int32_t max_raw_cl = 0;
+    for (size_t i = 0; i < n; ++i) if (raw_cl[i] + 1 > max_raw_cl) max_raw_cl = raw_cl[i] + 1;
+    std::vector<int32_t> remap(static_cast<size_t>(max_raw_cl), -1);
+    for (size_t i = 0; i < na; ++i) {
+      int32_t old_c = raw_cl[active_idx[i]];
+      int32_t id = remap[old_c];
+      if (id < 0) {
+        id = n_cl++;
+        remap[old_c] = id;
+      }
+      cl_codes[i] = id;
+    }
+    for (size_t k = 0; k < K; ++k) {
+      int32_t G = sizes[k];
+      std::vector<int32_t> fe_cl(static_cast<size_t>(G), -1);
+      bool is_nested = true;
+      for (size_t i = 0; i < na; ++i) {
+        int32_t g = codes[k][i];
+        int32_t c = cl_codes[i];
+        if (fe_cl[g] < 0) fe_cl[g] = c;
+        else if (fe_cl[g] != c) { is_nested = false; break; }
+      }
+      if (is_nested && G > 1) nested_df += (G - 1);
+    }
+  }
+
+  // Initialize mu and eta (using FE group mean for k=0 when K > 0 for fast warm start!)
+  double sum_w = 0.0, sum_wy = 0.0;
+  for (size_t i = 0; i < na; ++i) {
+    sum_w += w[i];
+    sum_wy += w[i] * y[i];
+  }
+  double y_mean = (sum_w > 0.0) ? (sum_wy / sum_w) : 0.5;
+
+  std::vector<double> eta(na, 0.0);
+  std::vector<double> mu(na, 0.0);
+
+  if (K > 0 && family_code == 1) {
+    // Warm-start Poisson eta from the first fixed effect's exact conditional mean!
+    int32_t G0 = sizes[0];
+    std::vector<double> g_wy(static_cast<size_t>(G0), 0.0);
+    std::vector<double> g_w_off(static_cast<size_t>(G0), 0.0);
+    const int32_t* c0 = codes[0].data();
+    for (size_t i = 0; i < na; ++i) {
+      g_wy[c0[i]] += w[i] * y[i];
+      g_w_off[c0[i]] += w[i] * std::exp(offset[i]);
+    }
+    std::vector<double> g_alpha(static_cast<size_t>(G0), std::log(std::max(y_mean, 1e-3)));
+    for (int32_t g = 0; g < G0; ++g) {
+      if (g_wy[g] > 0.0 && g_w_off[g] > 0.0) {
+        g_alpha[g] = std::log(g_wy[g] / g_w_off[g]);
+      }
+    }
+    for (size_t i = 0; i < na; ++i) {
+      eta[i] = offset[i] + g_alpha[c0[i]];
+    }
+  } else {
+    for (size_t i = 0; i < na; ++i) {
+      if (family_code == 1) {
+        double m0 = (y[i] > 0.0) ? y[i] : std::max(y_mean, 0.1);
+        eta[i] = std::log(m0);
+      } else if (family_code == 2) {
+        double p0 = (w[i] * y[i] + 0.5) / (w[i] + 1.0);
+        p0 = std::min(std::max(p0, 1e-4), 1.0 - 1e-4);
+        eta[i] = std::log(p0 / (1.0 - p0));
+      } else {
+        eta[i] = y[i];
+      }
+    }
+  }
+
+  auto eval_deviance_and_weights = [&](std::vector<double>& W_irls, std::vector<double>& z_resid) -> double {
+    double dev = 0.0;
+#ifdef _OPENMP
+#pragma omp parallel for reduction(+ : dev) num_threads(threads) if (na > 32768)
+#endif
+    for (size_t i = 0; i < na; ++i) {
+      double ei = eta[i];
+      double wi = w[i];
+      double yi = y[i];
+      if (family_code == 1) {
+        ei = std::min(std::max(ei, -35.0), 35.0);
+        double mui = std::exp(ei);
+        mu[i] = mui;
+        W_irls[i] = std::max(wi * mui, 1e-30);
+        z_resid[i] = (yi - mui) / std::max(mui, 1e-30);
+        double term = (yi > 0.0) ? (yi * (std::log(yi) - ei)) : 0.0;
+        dev += 2.0 * wi * (term - (yi - mui));
+      } else if (family_code == 2) {
+        ei = std::min(std::max(ei, -30.0), 30.0);
+        double pi = 1.0 / (1.0 + std::exp(-ei));
+        mu[i] = pi;
+        double v = std::max(pi * (1.0 - pi), 1e-12);
+        W_irls[i] = wi * v;
+        z_resid[i] = (yi - pi) / v;
+        double d1 = (yi > 0.0) ? (yi * std::log(yi / std::max(pi, 1e-15))) : 0.0;
+        double d2 = (yi < 1.0) ? ((1.0 - yi) * std::log((1.0 - yi) / std::max(1.0 - pi, 1e-15))) : 0.0;
+        dev += 2.0 * wi * (d1 + d2);
+      } else {
+        mu[i] = ei;
+        W_irls[i] = wi;
+        z_resid[i] = yi - ei;
+        double r = yi - ei;
+        dev += wi * r * r;
+      }
+    }
+    return dev;
+  };
+
+  std::vector<double> W_irls(na, 1.0);
+  std::vector<double> z_resid(na, 0.0);
+  size_t M_work = P + 1;
+  std::vector<double> Y_work(na * M_work, 0.0);
+  std::vector<double> X_tilde_warm(na * P, 0.0);
+  bool has_warm_x = false;
+
+  std::vector<double> beta(P, 0.0);
+  std::vector<double> XtWX_inv;
+  std::vector<int> kept_idx;
+
+  double dev_old = eval_deviance_and_weights(W_irls, z_resid);
+  double rel_change = 1.0;
+  bool converged = false;
+  int outer_iters = 0;
+
+  std::vector<std::vector<double>> h, inv_h;
+
+  for (int it = 1; it <= max_iter; ++it) {
+    outer_iters = it;
+    double inner_tol = (K > 0) ? std::max(tol * 0.05, std::min(1e-4, rel_change * rel_change)) : tol;
+
+    // Column 0 of Y_work is working response minus current X*beta: r_work = (eta - offset) + z_resid - X*beta
+    // Equivalently, solving for step delta_beta: column 0 is z_resid, and columns 1..P are X!
+    std::memcpy(Y_work.data(), z_resid.data(), na * sizeof(double));
+    if (K > 0) {
+      std::memcpy(Y_work.data() + na, X.data(), na * P * sizeof(double));
+      build_inv_weights(na, codes, sizes, W_irls.data(), h, inv_h);
+      int inner_it = 0;
+      demean_matrix_inplace(na, M_work, K, Y_work.data(), W_irls.data(), codes, sizes, h, inv_h,
+                            inner_tol, 1000, threads, inner_it);
+    } else {
+      std::memcpy(Y_work.data() + na, X.data(), na * P * sizeof(double));
+    }
+
+    // Assemble P x P weighted normal equations: A = X_tilde^T W_irls X_tilde, b = X_tilde^T W_irls z_tilde
+    std::vector<double> A(P * P, 0.0);
+    std::vector<double> b_rhs(P, 0.0);
+    const double* z_tilde = Y_work.data();
+    for (size_t a = 0; a < P; ++a) {
+      const double* xa = Y_work.data() + (a + 1) * na;
+      double sb = 0.0;
+#ifdef _OPENMP
+#pragma omp parallel for reduction(+ : sb) num_threads(threads) if (na > 32768)
+#endif
+      for (size_t i = 0; i < na; ++i) sb += W_irls[i] * xa[i] * z_tilde[i];
+      b_rhs[a] = sb;
+      for (size_t b = 0; b <= a; ++b) {
+        const double* xb = Y_work.data() + (b + 1) * na;
+        double sa = 0.0;
+#ifdef _OPENMP
+#pragma omp parallel for reduction(+ : sa) num_threads(threads) if (na > 32768)
+#endif
+        for (size_t i = 0; i < na; ++i) sa += W_irls[i] * xa[i] * xb[i];
+        A[a + b * P] = sa;
+        A[b + a * P] = sa;
+      }
+    }
+
+    std::vector<double> delta_beta;
+    solve_small_sym(static_cast<int>(P), A, b_rhs, delta_beta, XtWX_inv, kept_idx, 1e-10);
+
+    // Full linear predictor update: delta_eta_i = z_resid_i - (z_tilde_i - X_tilde_i * delta_beta)
+    // Notice that when K == 0, z_tilde_i == z_resid_i so delta_eta_i = X_i * delta_beta!
+    // When K > 0, z_resid_i - z_tilde_i is the exact FE projection of z_resid_i, and
+    // (X_i - X_tilde_i) * delta_beta is the exact FE projection of X * delta_beta!
+    std::vector<double> eta_prev = eta;
+    std::vector<double> delta_eta(na);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(threads) if (na > 32768)
+#endif
+    for (size_t i = 0; i < na; ++i) {
+      double x_db = 0.0;
+      for (size_t j = 0; j < P; ++j) {
+        x_db += Y_work[(j + 1) * na + i] * delta_beta[j];
+      }
+      delta_eta[i] = (z_resid[i] - z_tilde[i]) + x_db;
+      eta[i] = eta_prev[i] + delta_eta[i];
+    }
+
+    double dev_new = eval_deviance_and_weights(W_irls, z_resid);
+    // Step-halving safeguard if deviance increased significantly
+    int halvings = 0;
+    while ((!std::isfinite(dev_new) || dev_new > dev_old + 1e-6 * (1.0 + std::abs(dev_old))) && halvings < 10) {
+      halvings++;
+      double step = std::pow(0.5, halvings);
+      for (size_t i = 0; i < na; ++i) eta[i] = eta_prev[i] + step * delta_eta[i];
+      for (size_t j = 0; j < P; ++j) delta_beta[j] *= 0.5;
+      dev_new = eval_deviance_and_weights(W_irls, z_resid);
+    }
+
+    for (size_t j = 0; j < P; ++j) beta[j] += delta_beta[j];
+
+    rel_change = std::abs(dev_new - dev_old) / (0.1 + std::abs(dev_new));
+    double max_db = 0.0;
+    for (size_t j = 0; j < P; ++j) {
+      double rdb = std::abs(delta_beta[j]) / (1.0 + std::abs(beta[j]));
+      if (rdb > max_db) max_db = rdb;
+    }
+    dev_old = dev_new;
+
+    if (rel_change < tol && max_db < std::sqrt(tol)) {
+      // Final tight demeaning pass on X at convergence so XtWX_inv and sandwich meat are exact
+      if (K > 0 && inner_tol > tol * 0.1) {
+        std::memcpy(Y_work.data(), z_resid.data(), na * sizeof(double));
+        std::memcpy(Y_work.data() + na, X.data(), na * P * sizeof(double));
+        build_inv_weights(na, codes, sizes, W_irls.data(), h, inv_h);
+        int inner_it = 0;
+        demean_matrix_inplace(na, M_work, K, Y_work.data(), W_irls.data(), codes, sizes, h, inv_h,
+                              tol * 0.05, 1000, threads, inner_it);
+        std::fill(A.begin(), A.end(), 0.0);
+        std::fill(b_rhs.begin(), b_rhs.end(), 0.0);
+        for (size_t a = 0; a < P; ++a) {
+          const double* xa = Y_work.data() + (a + 1) * na;
+          double sb = 0.0;
+          for (size_t i = 0; i < na; ++i) sb += W_irls[i] * xa[i] * Y_work[i];
+          b_rhs[a] = sb;
+          for (size_t b = 0; b <= a; ++b) {
+            const double* xb = Y_work.data() + (b + 1) * na;
+            double sa = 0.0;
+            for (size_t i = 0; i < na; ++i) sa += W_irls[i] * xa[i] * xb[i];
+            A[a + b * P] = sa;
+            A[b + a * P] = sa;
+          }
+        }
+        std::vector<double> db2;
+        solve_small_sym(static_cast<int>(P), A, b_rhs, db2, XtWX_inv, kept_idx, 1e-10);
+        for (size_t j = 0; j < P; ++j) beta[j] += db2[j];
+      }
+      converged = true;
+      break;
+    }
+  }
+
+  size_t rank = kept_idx.size();
+  SEXP beta_sexp = PROTECT(Rf_allocVector(REALSXP, static_cast<R_xlen_t>(rank)));
+  for (size_t j = 0; j < rank; ++j) REAL(beta_sexp)[j] = beta[kept_idx[j]];
+
+  SEXP kept_sexp = PROTECT(Rf_allocVector(INTSXP, static_cast<R_xlen_t>(rank)));
+  for (size_t j = 0; j < rank; ++j) INTEGER(kept_sexp)[j] = kept_idx[j] + 1;
+
+  SEXP bread_sexp = PROTECT(Rf_allocMatrix(REALSXP, static_cast<int>(rank), static_cast<int>(rank)));
+  std::memcpy(REAL(bread_sexp), XtWX_inv.data(), rank * rank * sizeof(double));
+
+  SEXP meat_sexp = R_NilValue;
+  if (vcov_code == 1 || vcov_code == 2) {
+    meat_sexp = PROTECT(Rf_allocMatrix(REALSXP, static_cast<int>(rank), static_cast<int>(rank)));
+    double* meat = REAL(meat_sexp);
+    std::fill(meat, meat + rank * rank, 0.0);
+    // Score residual for canonical links: w_i * (y_i - mu_i) = W_irls[i] * z_resid[i]
+    std::vector<double> s_res(na);
+    for (size_t i = 0; i < na; ++i) s_res[i] = W_irls[i] * z_resid[i];
+
+    if (vcov_code == 1) {
+      for (size_t a = 0; a < rank; ++a) {
+        const double* xa = Y_work.data() + (static_cast<size_t>(kept_idx[a]) + 1) * na;
+        for (size_t b = 0; b <= a; ++b) {
+          const double* xb = Y_work.data() + (static_cast<size_t>(kept_idx[b]) + 1) * na;
+          double acc = 0.0;
+          for (size_t i = 0; i < na; ++i) {
+            double sr = s_res[i];
+            acc += sr * sr * xa[i] * xb[i];
+          }
+          meat[a + b * rank] = acc;
+          meat[b + a * rank] = acc;
+        }
+      }
+    } else if (vcov_code == 2 && n_cl > 0) {
+      size_t G = static_cast<size_t>(n_cl);
+      std::vector<double> scores(G * rank, 0.0);
+      for (size_t j = 0; j < rank; ++j) {
+        const double* xj = Y_work.data() + (static_cast<size_t>(kept_idx[j]) + 1) * na;
+        double* sj = scores.data() + j * G;
+        for (size_t i = 0; i < na; ++i) sj[cl_codes[i]] += s_res[i] * xj[i];
+      }
+      for (size_t a = 0; a < rank; ++a) {
+        const double* sa = scores.data() + a * G;
+        for (size_t b = 0; b <= a; ++b) {
+          const double* sb = scores.data() + b * G;
+          double acc = 0.0;
+          for (size_t g = 0; g < G; ++g) acc += sa[g] * sb[g];
+          meat[a + b * rank] = acc;
+          meat[b + a * rank] = acc;
+        }
+      }
+    }
+  }
+
+  SEXP levels_sexp = PROTECT(Rf_allocVector(REALSXP, static_cast<R_xlen_t>(K)));
+  for (size_t k = 0; k < K; ++k) REAL(levels_sexp)[k] = static_cast<double>(sizes[k]);
+
+  // Compute null deviance and total weighted count (nobs_orig)
+  double null_dev = 0.0;
+  for (size_t i = 0; i < na; ++i) {
+    double wi = w[i];
+    double yi = y[i];
+    if (family_code == 1) {
+      double mui = std::max(y_mean, 1e-30);
+      double term = (yi > 0.0) ? (yi * std::log(yi / mui)) : 0.0;
+      null_dev += 2.0 * wi * (term - (yi - mui));
+    } else if (family_code == 2) {
+      double pi = std::min(std::max(y_mean, 1e-15), 1.0 - 1e-15);
+      double d1 = (yi > 0.0) ? (yi * std::log(yi / pi)) : 0.0;
+      double d2 = (yi < 1.0) ? ((1.0 - yi) * std::log((1.0 - yi) / (1.0 - pi))) : 0.0;
+      null_dev += 2.0 * wi * (d1 + d2);
+    } else {
+      double r = yi - y_mean;
+      null_dev += wi * r * r;
+    }
+  }
+
+  SEXP out = PROTECT(Rf_allocVector(VECSXP, 11));
+  SEXP names = PROTECT(Rf_allocVector(STRSXP, 11));
+  SET_STRING_ELT(names, 0, Rf_mkChar("coef"));
+  SET_STRING_ELT(names, 1, Rf_mkChar("kept_idx"));
+  SET_STRING_ELT(names, 2, Rf_mkChar("bread"));
+  SET_STRING_ELT(names, 3, Rf_mkChar("meat"));
+  SET_STRING_ELT(names, 4, Rf_mkChar("deviance"));
+  SET_STRING_ELT(names, 5, Rf_mkChar("null_deviance"));
+  SET_STRING_ELT(names, 6, Rf_mkChar("iterations"));
+  SET_STRING_ELT(names, 7, Rf_mkChar("converged"));
+  SET_STRING_ELT(names, 8, Rf_mkChar("n_fe_levels"));
+  SET_STRING_ELT(names, 9, Rf_mkChar("n_clusters"));
+  SET_STRING_ELT(names, 10, Rf_mkChar("nested_df"));
+  Rf_setAttrib(out, R_NamesSymbol, names);
+  SET_VECTOR_ELT(out, 0, beta_sexp);
+  SET_VECTOR_ELT(out, 1, kept_sexp);
+  SET_VECTOR_ELT(out, 2, bread_sexp);
+  SET_VECTOR_ELT(out, 3, meat_sexp);
+  SET_VECTOR_ELT(out, 4, Rf_ScalarReal(dev_old));
+  SET_VECTOR_ELT(out, 5, Rf_ScalarReal(null_dev));
+  SET_VECTOR_ELT(out, 6, Rf_ScalarInteger(outer_iters));
+  SET_VECTOR_ELT(out, 7, Rf_ScalarLogical(converged));
+  SET_VECTOR_ELT(out, 8, levels_sexp);
+  SET_VECTOR_ELT(out, 9, Rf_ScalarInteger(n_cl));
+  SET_VECTOR_ELT(out, 10, Rf_ScalarInteger(nested_df));
+
+  UNPROTECT((vcov_code == 1 || vcov_code == 2) ? 7 : 6);
+  return out;
+}
+
+static const R_CallMethodDef CallEntries[] = {
+  {"dbreg_fe_demean_cpp",     (DL_FUNC) &dbreg_fe_demean_cpp,     7},
+  {"dbreg_fe_meat_cpp",       (DL_FUNC) &dbreg_fe_meat_cpp,       4},
+  {"dbreg_glm_hdfe_irls_cpp", (DL_FUNC) &dbreg_glm_hdfe_irls_cpp, 12},
+  {NULL, NULL, 0}
+};
+
+void R_init_dbreg(DllInfo* dll) {
+  R_registerRoutines(dll, NULL, CallEntries, NULL, NULL);
+  R_useDynamicSymbols(dll, FALSE);
+}
+
+}  // extern "C"

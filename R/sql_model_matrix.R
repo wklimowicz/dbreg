@@ -56,7 +56,8 @@ sql_model_matrix = function(
   expand = c("all", "interactions"),
   sep = "_x_",
   fe_vars = character(),
-  intercept = TRUE
+  intercept = TRUE,
+  schema_cache = NULL
 ) {
   expand = match.arg(expand)
   
@@ -81,7 +82,7 @@ sql_model_matrix = function(
   # expanded by level whatever its type)
   term_vars = Map(function(t, spec) if (is.null(spec)) strsplit(t, ":")[[1]] else c(spec[["f"]], spec[["var"]]), term_labels, i_specs)
   i_factors = unlist(lapply(i_specs, `[[`, "f"))
-  col_info = get_column_info(conn, table, unique(unlist(term_vars)), level_vars = i_factors)
+  col_info = get_column_info(conn, table, unique(unlist(term_vars)), level_vars = i_factors, schema_cache = schema_cache)
 
   # SQL-safe aliases for factor dummies, one per (variable, level), computed
   # once so that every term uses the same alias. They avoid the model's
@@ -138,16 +139,20 @@ sql_model_matrix = function(
 
 #' Get column types and factor levels from database
 #' @keywords internal
-get_column_info = function(conn, table, vars, level_vars = character()) {
+get_column_info = function(conn, table, vars, level_vars = character(), schema_cache = NULL) {
   # Build FROM clause
   from_sql = if (grepl("^FROM", table, ignore.case = TRUE)) table else paste("FROM", table)
   
   # Query to get types and sample values
   # Fetch zero rows to get the schema, then separate queries for factor levels
   # (sql_limit() handles dialects without LIMIT, e.g. SQL Server's TOP)
-  backend = detect_backend(conn)[["name"]]
-  schema_query = sql_limit(glue("SELECT {paste(vars, collapse = ', ')} {from_sql}"), 0, backend)
-  schema = dbGetQuery(conn, schema_query)
+  if (!is.null(schema_cache) && all(vars %in% names(schema_cache))) {
+    schema = schema_cache[vars]
+  } else {
+    backend = detect_backend(conn)[["name"]]
+    schema_query = sql_limit(glue("SELECT {paste(vars, collapse = ', ')} {from_sql}"), 0, backend)
+    schema = dbGetQuery(conn, schema_query)
+  }
   
   types = list()
   levels = list()

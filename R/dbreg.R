@@ -451,6 +451,35 @@ process_dbreg_inputs = function(inputs) {
 
   compress_ratio = resolve_compress_ratio(compress_ratio, fe)
 
+  all_model_vars = unique(c(yvar, xvars, fe, cluster_var, weights))
+  all_model_vars = all_model_vars[!is.na(all_model_vars) & nzchar(all_model_vars)]
+  backend_name = detect_backend(conn)[["name"]]
+  schema_zero = tryCatch(
+    dbGetQuery(conn, sql_limit(paste("SELECT", paste(all_model_vars, collapse = ", "), from_statement), 0, backend_name)),
+    error = function(e) NULL
+  )
+  double_cols = character(0)
+  if (!is.null(schema_zero)) {
+    double_cols = all_model_vars[vapply(all_model_vars, function(nm) {
+      col = schema_zero[[nm]]
+      is.double(col) && !inherits(col, c("integer64", "Date", "POSIXt", "difftime"))
+    }, logical(1))]
+    if (is.null(data) && !isTRUE(any_continuous) && any(xvars %in% double_cols)) {
+      # Check if floating-point xvars are genuinely continuous via a tiny 256-row sample
+      sample_x = intersect(xvars, double_cols)
+      sample_df = tryCatch(
+        dbGetQuery(conn, sql_limit(paste("SELECT", paste(sample_x, collapse = ", "), from_statement), 256L, backend_name)),
+        error = function(e) NULL
+      )
+      if (!is.null(sample_df) && nrow(sample_df) > 0L) {
+        any_continuous = any(vapply(sample_x, function(v) {
+          xv = sample_df[[v]]
+          length(unique(xv)) > min(50L, 0.2 * length(xv))
+        }, logical(1)))
+      }
+    }
+  }
+
   from_statement = filter_estimation_sample(
     from_statement,
     vars = c(yvar, xvars, fe, cluster_var),
@@ -465,7 +494,7 @@ process_dbreg_inputs = function(inputs) {
     c(
       "fml", "yvar", "xvars", "term_labels", "has_interactions", "intercept", "fe",
       "from_statement", "compress_ratio", "any_continuous", "is_balanced",
-      "weights", "cluster_var", "name_map", "source_map"
+      "weights", "cluster_var", "name_map", "source_map", "schema_zero", "double_cols"
     )
   )
   invisible(inputs)
@@ -653,15 +682,15 @@ dbreg_is_balanced_panel = function(inputs) {
   }
   fe_expr = paste(fe, collapse = ", ")
   balance_sql = glue(
-    "SELECT COUNT(DISTINCT cnt) AS n_distinct_counts, COUNT(*) AS n_cells, ",
+    "SELECT MIN(cnt) AS min_cnt, MAX(cnt) AS max_cnt, COUNT(*) AS n_cells, ",
     "(COUNT(DISTINCT {fe[1]}) * COUNT(DISTINCT {fe[2]})) AS n_expected ",
     "FROM (SELECT COUNT(*) AS cnt, {fe[1]}, {fe[2]} {from_statement} GROUP BY {fe_expr}) t"
   )
   res = tryCatch(dbGetQuery(conn, balance_sql), error = function(e) NULL)
-  if (is.null(res)) {
+  if (is.null(res) || nrow(res) == 0L || is.na(res[["min_cnt"]])) {
     return(NA)
   }
-  res[["n_distinct_counts"]] == 1 && res[["n_cells"]] == res[["n_expected"]]
+  res[["min_cnt"]] == res[["max_cnt"]] && res[["n_cells"]] == res[["n_expected"]]
 }
 
 # AP implementation: "window" (SQL window sweeps) or "join" (group-mean
@@ -890,18 +919,24 @@ choose_strategy = function(inputs) {
       "SELECT CAST(COUNT(*) AS BIGINT) AS n FROM (SELECT * {from_statement}) t"
     )
     total_n = as.numeric(dbGetQuery(conn, total_sql)[["n"]])
+    inputs[["n_total_est"]] = total_n
+    cap = floor(min(compress_nmax, compress_ratio * max(total_n, 1)))
+    backend = detect_backend(conn)[["name"]]
 
     # Helper to count distinct tuples (works for single or multi-column)
-    count_distinct_tuples = function(cols) {
+    count_distinct_tuples = function(cols, limit_cap = NULL) {
       cols_expr = paste(cols, collapse = ", ")
-      # Use subquery counting distinct tuples (portable and works in DuckDB/SQL Server/etc)
+      inner = glue("SELECT DISTINCT {cols_expr} {from_statement}")
+      if (!is.null(limit_cap) && is.finite(limit_cap) && limit_cap >= 1) {
+        inner = sql_limit(inner, as.integer(limit_cap) + 1L, backend)
+      }
       sql = glue(
-        "SELECT CAST(COUNT(*) AS BIGINT) AS g FROM (SELECT DISTINCT {cols_expr} {from_statement}) t"
+        "SELECT CAST(COUNT(*) AS BIGINT) AS g FROM ({inner}) t"
       )
       as.numeric(dbGetQuery(conn, sql)[["g"]])
     }
 
-    if (length(fe)) {
+    if (verbose && length(fe)) {
       # count unique FE groups (may be single or multi-column)
       n_groups_fe = tryCatch(count_distinct_tuples(fe), error = function(e) {
         NA_integer_
@@ -910,9 +945,9 @@ choose_strategy = function(inputs) {
       n_groups_fe = NA_integer_
     }
 
-    # count unique keys over regressors + FEs (may be multi-column)
+    # count unique keys over regressors + FEs (bounded by cap + 1 unless verbose)
     n_groups_total = tryCatch(
-      count_distinct_tuples(key_cols),
+      count_distinct_tuples(key_cols, limit_cap = if (verbose) NULL else cap),
       error = function(e) NA_integer_
     )
 
@@ -949,61 +984,63 @@ choose_strategy = function(inputs) {
     if (verbose) {
       message(sprintf("[%s] Auto strategy:", tag))
     }
-    est_cr = tryCatch(estimate_compression(), error = function(e) {
-      NA_real_
-    })
-    comp_size = attr(est_cr, "comp_size")
-    fail_compress_ratio = !is.na(est_cr) && est_cr > compress_ratio
-    fail_compress_nmax = !is.na(est_cr) && comp_size > compress_nmax
+    if (!verbose && isTRUE(any_continuous) && length(fe) == 0) {
+      chosen_strategy = "moments"
+    } else {
+      est_cr = tryCatch(estimate_compression(), error = function(e) {
+        NA_real_
+      })
+      comp_size = attr(est_cr, "comp_size")
+      fail_compress_ratio = !is.na(est_cr) && est_cr > compress_ratio
+      fail_compress_nmax = !is.na(est_cr) && comp_size > compress_nmax
 
-    if (verbose) {
-      compress_ratio_msg_sign = if (fail_compress_ratio) " exceeds " else " satisfies "
-      message(paste0(
-        "        - ",
-        "compression ratio (", sprintf("%.2f", est_cr), ")",
-        compress_ratio_msg_sign,
-        "threshold (", compress_ratio, ")"
-      ))
-      # only print compress nmax message if it fails (edge case)
-      if (fail_compress_nmax) {
-        compress_nmax_msg_sign = if (fail_compress_nmax) " exceeds " else " satisfies "
+      if (verbose) {
+        compress_ratio_msg_sign = if (fail_compress_ratio) " exceeds " else " satisfies "
         message(paste0(
           "        - ",
-          "compressed data size (", prettyNum(comp_size, big.mark = ","), " rows)",
-          compress_nmax_msg_sign,
-          "threshold (", prettyNum(compress_nmax, big.mark = ","), " rows)"
+          "compression ratio (", sprintf("%.2f", est_cr), ")",
+          compress_ratio_msg_sign,
+          "threshold (", compress_ratio, ")"
         ))
-      }
-    }
-
-    if (length(fe) == 0) {
-      if (verbose) {
-        if (any_continuous) {
-          message("        - continuous variables detected")
+        # only print compress nmax message if it fails (edge case)
+        if (fail_compress_nmax) {
+          compress_nmax_msg_sign = if (fail_compress_nmax) " exceeds " else " satisfies "
+          message(paste0(
+            "        - ",
+            "compressed data size (", prettyNum(comp_size, big.mark = ","), " rows)",
+            compress_nmax_msg_sign,
+            "threshold (", prettyNum(compress_nmax, big.mark = ","), " rows)"
+          ))
         }
       }
-      if (any_continuous || (fail_compress_ratio || fail_compress_nmax)) {
-        chosen_strategy = "moments"
-      } else {
-        chosen_strategy = "compress"
-      }
-    } else if (length(fe) >= 1) {
-      if (fail_compress_ratio || fail_compress_nmax) {
-        chosen_strategy = "demean"
-        if (length(fe) == 2) {
-          is_balanced = dbreg_is_balanced_panel(inputs)
-          if (verbose) {
+
+      if (length(fe) == 0) {
+        if (verbose) {
+          if (any_continuous) {
+            message("        - continuous variables detected")
+          }
+        }
+        if (any_continuous || (fail_compress_ratio || fail_compress_nmax)) {
+          chosen_strategy = "moments"
+        } else {
+          chosen_strategy = "compress"
+        }
+      } else if (length(fe) >= 1) {
+        if (fail_compress_ratio || fail_compress_nmax) {
+          chosen_strategy = "demean"
+          if (verbose && length(fe) == 2) {
+            is_balanced = dbreg_is_balanced_panel(inputs)
             if (isTRUE(is_balanced)) {
               message("        - panel is balanced")
             } else {
               message("        - panel is unbalanced (using alternating projections)")
             }
+          } else if (length(fe) > 2 && verbose) {
+            message("        - more than 2 FEs, using alternating projections")
           }
-        } else if (length(fe) > 2 && verbose) {
-          message("        - more than 2 FEs, using alternating projections")
+        } else {
+          chosen_strategy = "compress"
         }
-      } else {
-        chosen_strategy = "compress"
       }
     }
     if (verbose) {

@@ -68,6 +68,7 @@ Enhances:
   dbplyr
 Config/Needs/website: etiennebacher/altdoc
 Encoding: UTF-8
+ByteCompile: true
 License: MIT + file LICENSE
 URL: https://grantmcdermott.com/dbreg/
 BugReports: https://github.com/grantmcdermott/dbreg/issues

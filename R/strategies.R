@@ -23,7 +23,8 @@ execute_moments_strategy = function(inputs) {
     table_ref,
     expand = "all",
     fe_vars = fe,
-    intercept = intercept
+    intercept = intercept,
+    schema_cache = inputs[["schema_zero"]]
   )
   xvars_sql = sql_design[["select_exprs"]]
   xvar_names = sql_design[["aliases"]]
@@ -113,7 +114,8 @@ execute_demean_strategy = function(inputs) {
     conn,
     table_ref,
     expand = "all",
-    fe_vars = fe
+    fe_vars = fe,
+    schema_cache = inputs[["schema_zero"]]
   )
   xvars_sql = sql_design[["select_exprs"]]
   xvar_names = sql_design[["aliases"]]
@@ -224,7 +226,8 @@ execute_mundlak_strategy = function(inputs) {
     conn,
     table_ref,
     expand = "all",
-    fe_vars = fe
+    fe_vars = fe,
+    schema_cache = inputs[["schema_zero"]]
   )
   xvars_sql = sql_design[["select_exprs"]]
   xvar_names = sql_design[["aliases"]]

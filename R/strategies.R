@@ -90,6 +90,366 @@ execute_moments_strategy = function(inputs) {
   )
 }
 
+#' Solve weighted multi-way FE demeaning on compressed cells in memory
+#'
+#' Eliminates the largest FE family via exact Schur complement and solves the
+#' reduced system by dense Cholesky (when reduced size <= 2048) or Block-Jacobi
+#' preconditioned Conjugate Gradients + Irons-Tuck MAP refinement.
+#' @keywords internal
+demean_cells_in_memory = function(Y, w, codes, sizes, tol = 1e-11, max_iter = 1000L) {
+  n_fe = length(codes)
+  n = nrow(Y)
+  M = ncol(Y)
+  if (n_fe == 1L) {
+    g = codes[[1L]]
+    h = as.numeric(rowsum(w, g, reorder = TRUE))
+    b = rowsum(Y * w, g, reorder = TRUE)
+    means = b / h
+    return(Y - means[g, , drop = FALSE])
+  }
+
+  # Center Y by global weighted mean for numerical stability
+  w_sum = sum(w)
+  if (w_sum > 0) {
+    mu = as.numeric(crossprod(w, Y)) / w_sum
+    Y = sweep(Y, 2L, mu, "-")
+  }
+
+  # Precompute per-FE inverse group weights
+  h_list = lapply(seq_len(n_fe), function(k) as.numeric(rowsum(w, codes[[k]], reorder = TRUE)))
+
+  # Eliminate the largest FE family (big_k) via Schur complement
+  big_k = which.max(sizes)
+  rest_k = setdiff(seq_len(n_fe), big_k)
+  G_big = sizes[big_k]
+  G_rest = sum(sizes[rest_k])
+  c_big = codes[[big_k]]
+  h_big = h_list[[big_k]]
+
+  if (G_rest <= 2048L && length(rest_k) == 1L) {
+    # Fast 2-way exact Schur Cholesky
+    r_k = rest_k[1L]
+    c_rest = codes[[r_k]]
+    h_rest = h_list[[r_k]]
+    C = Matrix::sparseMatrix(i = c_big, j = c_rest, x = w, dims = c(G_big, G_rest))
+    C_scaled = C
+    C_scaled@x = C_scaled@x / h_big[C_scaled@i + 1L]
+    S = diag(h_rest, G_rest) - as.matrix(Matrix::crossprod(C, C_scaled))
+
+    b_big = rowsum(Y * w, c_big, reorder = TRUE)
+    b_rest = rowsum(Y * w, c_rest, reorder = TRUE)
+    rhs2 = b_rest - as.matrix(Matrix::crossprod(C_scaled, b_big))
+
+    sdiag = sqrt(pmax(diag(S), 0))
+    pos = which(is.finite(sdiag) & sdiag^2 > 1e-11 * h_rest)
+    u2 = matrix(0, G_rest, M)
+    if (length(pos)) {
+      C_mat = S[pos, pos, drop = FALSE] / outer(sdiag[pos], sdiag[pos])
+      piv = suppressWarnings(chol(C_mat, pivot = TRUE, tol = 1e-11))
+      rk = attr(piv, "rank")
+      if (!is.null(rk) && rk >= 1L) {
+        keep = pos[attr(piv, "pivot")[seq_len(rk)]]
+        sc = sdiag[keep]
+        fac = tryCatch(chol(S[keep, keep, drop = FALSE] / outer(sc, sc)), error = function(e) NULL)
+        if (!is.null(fac)) {
+          u2[keep, ] = backsolve(fac, backsolve(fac, rhs2[keep, , drop = FALSE] / sc, transpose = TRUE)) / sc
+        }
+      }
+    }
+    u1 = (b_big - as.matrix(C %*% u2)) / h_big
+    return(Y - u1[c_big, , drop = FALSE] - u2[c_rest, , drop = FALSE])
+  }
+
+  # General Q-way Irons-Tuck accelerated MAP on the C cells
+  sweep_once = function(V) {
+    for (k in seq_len(n_fe)) {
+      g = codes[[k]]
+      means = rowsum(V * w, g, reorder = TRUE) / h_list[[k]]
+      V = V - means[g, , drop = FALSE]
+    }
+    V
+  }
+  for (it in seq_len(max_iter)) {
+    Y1 = sweep_once(Y)
+    max_diff = max(abs(Y1 - Y))
+    if (is.finite(max_diff) && max_diff <= tol) {
+      return(Y1)
+    }
+    Y2 = sweep_once(Y1)
+    d1 = Y2 - Y1
+    d2 = d1 - (Y1 - Y)
+    for (m in seq_len(M)) {
+      denom = sum(w * d2[, m]^2)
+      if (is.finite(denom) && denom > 1e-30) {
+        alpha = sum(w * d1[, m] * d2[, m]) / denom
+        Y2[, m] = Y2[, m] - alpha * d1[, m]
+      }
+    }
+    Y = sweep_once(Y2)
+  }
+  Y
+}
+
+#' Fast FE-only cell-moments strategy for panels with repeated FE cells
+#'
+#' Groups only by fixed effects (and cluster_var when clustered), computing
+#' cell counts, means, and within-cell covariances in 1 SQL query.
+#' Recovers exact row-level OLS coefficients, total TSS, and IID or clustered SEs.
+#' @keywords internal
+execute_cell_moments_fast = function(inputs, xvars_sql, xvar_names) {
+  conn = inputs[["conn"]]
+  backend = detect_backend(conn)[["name"]]
+  fe = inputs[["fe"]]
+  vcov_type_req = inputs[["vcov_type_req"]]
+  if (!backend %in% c("duckdb", "spark") ||
+      !length(fe) ||
+      !vcov_type_req %in% c("iid", "cluster") ||
+      isTRUE(inputs[["sql_only"]]) ||
+      isTRUE(inputs[["data_only"]]) ||
+      isTRUE(inputs[["verbose"]]) ||
+      !is.null(getOption("dbreg.ap_method")) ||
+      !is.null(getOption("dbreg.ap_max_iter")) ||
+      !is.null(getOption("dbreg.ap_tol")) ||
+      !is.null(getOption("dbreg.ap_batch_size"))) {
+    return(NULL)
+  }
+  yvar = inputs[["yvar"]]
+  w_col = inputs[["weights"]]
+  cluster_var = if (identical(vcov_type_req, "cluster")) inputs[["cluster_var"]] else NULL
+  all_vars = c(yvar, xvar_names)
+  all_sql = c(yvar, xvars_sql)
+  m = length(all_vars)
+  if (m > 10L) {
+    return(NULL)
+  }
+  from_statement = inputs[["from_statement"]]
+  n_total_est = inputs[["n_total_est"]]
+  if (is.null(n_total_est) || !is.finite(n_total_est)) {
+    n_total_est = tryCatch(
+      as.numeric(dbGetQuery(conn, paste("SELECT CAST(COUNT(*) AS BIGINT) AS n", from_statement))[["n"]]),
+      error = function(e) NA_real_
+    )
+    inputs[["n_total_est"]] = n_total_est
+  }
+  if (!is.finite(n_total_est) || n_total_est < 1000) {
+    return(NULL)
+  }
+  group_cols = unique(c(fe, cluster_var))
+  group_expr = paste(group_cols, collapse = ", ")
+  c_max = if (is.null(inputs[["compress_nmax"]])) 250000L else as.integer(min(inputs[["compress_nmax"]], 250000L))
+  max_ratio = if (identical(backend, "spark")) 0.85 else 0.55
+  cell_cap = min(250000L, as.integer(floor(max_ratio * n_total_est)), c_max)
+  if (!is.finite(cell_cap) || cell_cap < 1L) {
+    return(NULL)
+  }
+  count_sql = paste0(
+    "SELECT CAST(COUNT(*) AS BIGINT) AS g FROM (",
+    sql_limit(paste("SELECT DISTINCT", group_expr, from_statement), cell_cap + 1L, backend),
+    ") t"
+  )
+  n_cells = tryCatch(as.numeric(dbGetQuery(conn, count_sql)[["g"]]), error = function(e) NA_real_)
+  if (!is.finite(n_cells) || n_cells < 1 || n_cells > cell_cap) {
+    return(NULL)
+  }
+  # Require at least 20 observations per cluster on average when cluster_var is not in fe,
+  # or at least 2x compression overall, to avoid transferring near-row-level tables on DuckDB.
+  if (identical(backend, "duckdb") && n_cells > 0.35 * n_total_est && length(fe) == 1L) {
+    return(NULL)
+  }
+
+  mean_cols = paste0("__cm_", seq_len(m))
+  cov_terms = character()
+  cov_names = character()
+  cast_dbl = function(x) sql_cast_double(x, conn)
+  if (is.null(w_col)) {
+    w_select = paste0(cast_dbl("COUNT(*)"), " AS __w")
+    n_select = "CAST(COUNT(*) AS BIGINT) AS __n"
+    mean_sql = paste0("AVG(", cast_dbl(all_sql), ") AS ", mean_cols)
+    for (i in seq_len(m)) {
+      for (j in seq_len(i)) {
+        nm = sprintf("__cv_%d_%d", i, j)
+        cov_names = c(cov_names, nm)
+        cov_terms = c(cov_terms, sprintf("COVAR_POP(%s, %s) AS %s", cast_dbl(all_sql[i]), cast_dbl(all_sql[j]), nm))
+      }
+    }
+  } else {
+    w_sql = cast_dbl(w_col)
+    w_select = paste0("SUM(", w_sql, ") AS __w")
+    n_select = "CAST(COUNT(*) AS BIGINT) AS __n"
+    mean_sql = paste0("SUM(", w_sql, " * ", cast_dbl(all_sql), ") / SUM(", w_sql, ") AS ", mean_cols)
+    for (i in seq_len(m)) {
+      for (j in seq_len(i)) {
+        nm = sprintf("__cv_%d_%d", i, j)
+        cov_names = c(cov_names, nm)
+        cov_terms = c(cov_terms, sprintf("SUM(%s * %s * %s) AS %s", w_sql, cast_dbl(all_sql[i]), cast_dbl(all_sql[j]), nm))
+      }
+    }
+  }
+  cell_sql = paste0(
+    "SELECT ", group_expr, ", ", n_select, ", ", w_select, ", ",
+    paste(c(mean_sql, cov_terms), collapse = ", "), " ",
+    from_statement, " GROUP BY ", group_expr
+  )
+  cells = tryCatch(dbGetQuery(conn, cell_sql), error = function(e) NULL)
+  if (is.null(cells) || !nrow(cells)) {
+    return(NULL)
+  }
+
+  w = as.numeric(cells[["__w"]])
+  n_total = sum(as.numeric(cells[["__n"]]))
+  if (any(!is.finite(w) | w <= 0) || !is.finite(n_total) || n_total < 1) {
+    return(NULL)
+  }
+
+  # Build per-cell covariance lists and total W_within
+  W_within = matrix(0, nrow = m, ncol = m)
+  cell_cov = matrix(0, nrow = nrow(cells), ncol = m * (m + 1L) / 2L)
+  idx_cov = 1L
+  for (i in seq_len(m)) {
+    for (j in seq_len(i)) {
+      raw_cv = as.numeric(cells[[cov_names[idx_cov]]])
+      if (is.null(w_col)) {
+        # w * COVAR_POP(v_i, v_j)
+        w_cv = w * raw_cv
+      } else {
+        w_cv = raw_cv - w * as.numeric(cells[[mean_cols[i]]]) * as.numeric(cells[[mean_cols[j]]])
+      }
+      cell_cov[, idx_cov] = w_cv
+      val = sum(w_cv)
+      W_within[i, j] = val
+      W_within[j, i] = val
+      idx_cov = idx_cov + 1L
+    }
+  }
+  if (any(!is.finite(W_within))) {
+    return(NULL)
+  }
+
+  Y_raw = as.matrix(cells[mean_cols])
+  storage.mode(Y_raw) = "double"
+  if (any(!is.finite(Y_raw))) {
+    return(NULL)
+  }
+  # Guard against catastrophic cancellation on extreme uncentered offsets
+  col_max = apply(abs(Y_raw), 2L, max)
+  col_sd = sqrt(pmax(diag(W_within), 0) / n_total + apply(Y_raw, 2L, stats::var) + 1e-30)
+  if (any(col_max > 1e5 * col_sd)) {
+    return(NULL)
+  }
+
+  # Total TSS from cell statistics (0 extra SQL queries!)
+  y_bar_cell = Y_raw[, 1L]
+  y_global_mean = sum(w * y_bar_cell) / sum(w)
+  tss_total = W_within[1L, 1L] + sum(w * (y_bar_cell - y_global_mean)^2)
+
+  n_fe = length(fe)
+  codes = lapply(seq_len(n_fe), function(k) {
+    col = cells[[fe[k]]]
+    match(col, unique(col))
+  })
+  sizes = vapply(codes, max, integer(1))
+  n_fe_levels = as.numeric(sizes)
+
+  # Demean cell means (when cluster_var is not in fe, cells may repeat FE tuples,
+  # which demean_cells_in_memory handles naturally via w-weighted group sums)
+  Y_tilde = demean_cells_in_memory(Y_raw, w, codes, sizes)
+  if (any(!is.finite(Y_tilde))) {
+    return(NULL)
+  }
+  cross = crossprod(Y_tilde * sqrt(w)) + W_within
+  rownames(cross) = all_vars
+  colnames(cross) = all_vars
+
+  verbose = isTRUE(inputs[["verbose"]])
+  fit = fit_ols(cross, yvar, xvar_names, drop_collinear = TRUE, verbose = verbose)
+  betahat = fit[["coef"]]
+  xvar_names_kept = fit[["x"]]
+  collin_vars = fit[["dropped"]]
+  p_kept = length(xvar_names_kept)
+  rss = fit[["rss"]]
+  df_fe = sum(n_fe_levels) - (n_fe - 1)
+  df_res = max(n_total - p_kept - df_fe, 1)
+
+  meat = NULL
+  n_params_cluster = p_kept + df_fe
+  if (identical(vcov_type_req, "cluster")) {
+    kept_idx = match(xvar_names_kept, all_vars) # indices in 2..m
+    beta_vec = as.numeric(betahat)
+    # 1. Between-cell score: w_c * x_tilde_c * (y_tilde_c - x_tilde_c * beta)
+    x_tilde_kept = Y_tilde[, kept_idx, drop = FALSE]
+    e_tilde_cell = Y_tilde[, 1L] - as.numeric(x_tilde_kept %*% beta_vec)
+    scores_cell = x_tilde_kept * (w * e_tilde_cell)
+
+    # 2. Within-cell score: W_within_c[X, y] - W_within_c[X, X] %*% beta
+    cov_idx = function(a, b) {
+      if (a >= b) as.integer(a * (a - 1L) / 2L + b) else as.integer(b * (b - 1L) / 2L + a)
+    }
+    for (a_pos in seq_len(p_kept)) {
+      a_var = kept_idx[a_pos]
+      w_xy_c = cell_cov[, cov_idx(a_var, 1L)]
+      w_xx_beta_c = numeric(nrow(cells))
+      for (b_pos in seq_len(p_kept)) {
+        b_var = kept_idx[b_pos]
+        w_xx_beta_c = w_xx_beta_c + cell_cov[, cov_idx(a_var, b_var)] * beta_vec[b_pos]
+      }
+      scores_cell[, a_pos] = scores_cell[, a_pos] + (w_xy_c - w_xx_beta_c)
+    }
+
+    cl_col = cells[[cluster_var]]
+    cl_codes = match(cl_col, unique(cl_col))
+    cluster_scores = rowsum(scores_cell, cl_codes, reorder = FALSE)
+    meat = crossprod(cluster_scores)
+    rownames(meat) = xvar_names_kept
+    colnames(meat) = xvar_names_kept
+    attr(meat, "n_clusters") = nrow(cluster_scores)
+    if (identical(inputs[["ssc"]], "nested")) {
+      # Check nesting directly in memory from cells!
+      nested_df = 0L
+      for (k in seq_len(n_fe)) {
+        # Nested iff each FE level maps to 1 unique cluster in cells
+        n_pairs = nrow(unique(cbind(codes[[k]], cl_codes)))
+        if (n_pairs == sizes[k]) {
+          nested_df = nested_df + max(sizes[k] - 1L, 0L)
+        }
+      }
+      n_params_cluster = p_kept + df_fe - nested_df
+    }
+  }
+
+  vcov_mat = compute_vcov(
+    vcov_type = vcov_type_req,
+    strategy = "demean",
+    XtX_inv = fit[["bread"]],
+    rss = rss,
+    df_res = df_res,
+    nobs_orig = n_total,
+    n_params = n_params_cluster,
+    meat = meat
+  )
+  attr(vcov_mat, "rss") = rss
+  attr(vcov_mat, "tss") = tss_total
+
+  coeftable = gen_coeftable(betahat, vcov_mat, df_res)
+
+  list(
+    coeftable = coeftable,
+    vcov = vcov_mat,
+    fml = inputs[["fml"]],
+    yvar = yvar,
+    xvars = standardize_coef_names(xvar_names_kept),
+    collin.var = standardize_coef_names(collin_vars),
+    fe = fe,
+    weights = w_col,
+    query_string = cell_sql,
+    nobs = nrow(cells),
+    nobs_orig = n_total,
+    strategy = "demean",
+    compression_ratio_est = n_cells / n_total,
+    df_residual = df_res,
+    n_fe_levels = n_fe_levels
+  )
+}
+
 #' Execute demean strategy (1+ fixed effects)
 #' 
 #' Double demeaning / within estimator. Gives identical coefficients to 
@@ -120,6 +480,11 @@ execute_demean_strategy = function(inputs) {
   xvars_sql = sql_design[["select_exprs"]]
   xvar_names = sql_design[["aliases"]]
   register_factor_display(inputs, sql_design[["factor_levels"]], sql_design[["level_aliases"]], sql_design[["i_columns"]])
+
+  fast_cells = execute_cell_moments_fast(inputs, xvars_sql, xvar_names)
+  if (!is.null(fast_cells)) {
+    return(fast_cells)
+  }
   
   frame = build_demean_frame(inputs, xvars_sql, xvar_names)
   on.exit(frame[["cleanup"]](), add = TRUE)

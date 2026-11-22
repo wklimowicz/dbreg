@@ -451,41 +451,57 @@ process_dbreg_inputs = function(inputs) {
 
   compress_ratio = resolve_compress_ratio(compress_ratio, fe)
 
-  all_model_vars = unique(c(yvar, xvars, fe, cluster_var, weights))
-  all_model_vars = all_model_vars[!is.na(all_model_vars) & nzchar(all_model_vars)]
-  backend_name = detect_backend(conn)[["name"]]
-  schema_zero = tryCatch(
-    dbGetQuery(conn, sql_limit(paste("SELECT", paste(all_model_vars, collapse = ", "), from_statement), 0, backend_name)),
-    error = function(e) NULL
-  )
-  double_cols = character(0)
-  if (!is.null(schema_zero)) {
-    double_cols = all_model_vars[vapply(all_model_vars, function(nm) {
-      col = schema_zero[[nm]]
-      is.double(col) && !inherits(col, c("integer64", "Date", "POSIXt", "difftime"))
-    }, logical(1))]
-    if (is.null(data) && !isTRUE(any_continuous) && any(xvars %in% double_cols)) {
-      # Check if floating-point xvars are genuinely continuous via a tiny 256-row sample
-      sample_x = intersect(xvars, double_cols)
-      sample_df = tryCatch(
-        dbGetQuery(conn, sql_limit(paste("SELECT", paste(sample_x, collapse = ", "), from_statement), 256L, backend_name)),
-        error = function(e) NULL
-      )
-      if (!is.null(sample_df) && nrow(sample_df) > 0L) {
-        any_continuous = any(vapply(sample_x, function(v) {
-          xv = sample_df[[v]]
-          length(unique(xv)) > min(50L, 0.2 * length(xv))
-        }, logical(1)))
-      }
-    }
-  }
-
   from_statement = filter_estimation_sample(
     from_statement,
     vars = c(yvar, xvars, fe, cluster_var),
     weights = weights,
     drop_missings = drop_missings
   )
+
+  all_model_vars = unique(c(yvar, xvars, fe, cluster_var, weights))
+  all_model_vars = all_model_vars[!is.na(all_model_vars) & nzchar(all_model_vars)]
+  backend_name = detect_backend(conn)[["name"]]
+  sample_df = tryCatch(
+    dbGetQuery(conn, sql_limit(paste("SELECT", paste(all_model_vars, collapse = ", "), from_statement), 256L, backend_name)),
+    error = function(e) NULL
+  )
+  schema_zero = if (!is.null(sample_df)) sample_df[0L, , drop = FALSE] else NULL
+  double_cols = character(0)
+  truly_continuous = FALSE
+  has_extreme_offset = FALSE
+  if (!is.null(schema_zero)) {
+    double_cols = all_model_vars[vapply(all_model_vars, function(nm) {
+      col = schema_zero[[nm]]
+      is.double(col) && !inherits(col, c("integer64", "Date", "POSIXt", "difftime"))
+    }, logical(1))]
+    sample_x = intersect(xvars, double_cols)
+    if (!is.null(sample_df) && nrow(sample_df) > 0L && length(sample_x)) {
+      if (is.null(data) && !isTRUE(any_continuous)) {
+        any_continuous = any(vapply(sample_x, function(v) {
+          xv = sample_df[[v]]
+          length(unique(xv)) > min(50L, 0.2 * length(xv))
+        }, logical(1)))
+      }
+      if (nrow(sample_df) >= 256L && is.finite(compress_ratio) && compress_ratio <= 0.6) {
+        truly_continuous = any(vapply(sample_x, function(v) {
+          xv = sample_df[[v]]
+          xv = xv[!is.na(xv)]
+          length(xv) >= 256L && length(unique(xv)) >= 245L
+        }, logical(1)))
+      }
+    }
+    num_check_cols = unique(c(intersect(yvar, double_cols), sample_x))
+    if (!is.null(sample_df) && nrow(sample_df) >= 2L && length(num_check_cols)) {
+      has_extreme_offset = any(vapply(num_check_cols, function(v) {
+        xv = as.numeric(sample_df[[v]])
+        xv = xv[is.finite(xv)]
+        if (length(xv) < 2L) return(FALSE)
+        s = stats::sd(xv)
+        is.finite(s) && s > 0 && max(abs(xv)) > 1e5 * s
+      }, logical(1)))
+    }
+  }
+
   is_balanced = NULL
 
   env2env(
@@ -493,7 +509,8 @@ process_dbreg_inputs = function(inputs) {
     inputs,
     c(
       "fml", "yvar", "xvars", "term_labels", "has_interactions", "intercept", "fe",
-      "from_statement", "compress_ratio", "any_continuous", "is_balanced",
+      "from_statement", "compress_ratio", "any_continuous", "truly_continuous",
+      "has_extreme_offset", "sample_df", "is_balanced",
       "weights", "cluster_var", "name_map", "source_map", "schema_zero", "double_cols"
     )
   )
@@ -986,6 +1003,8 @@ choose_strategy = function(inputs) {
     }
     if (!verbose && isTRUE(any_continuous) && length(fe) == 0) {
       chosen_strategy = "moments"
+    } else if (!verbose && isTRUE(inputs[["truly_continuous"]]) && length(fe) >= 1) {
+      chosen_strategy = "demean"
     } else {
       est_cr = tryCatch(estimate_compression(), error = function(e) {
         NA_real_

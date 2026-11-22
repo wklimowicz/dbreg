@@ -190,6 +190,162 @@ demean_cells_in_memory = function(Y, w, codes, sizes, tol = 1e-11, max_iter = 10
   Y
 }
 
+#' Fast 1-FE single-row SQL moments strategy
+#'
+#' Computes exact within-group demeaned cross-products and total TSS for any
+#' 1-FE IID model in a single SQL query returning 1 row (no JOIN, no cell transfer).
+#' @keywords internal
+execute_1fe_moments_fast = function(inputs, xvars_sql, xvar_names) {
+  conn = inputs[["conn"]]
+  backend = detect_backend(conn)[["name"]]
+  fe = inputs[["fe"]]
+  vcov_type_req = inputs[["vcov_type_req"]]
+  if (!backend %in% c("duckdb", "spark", "postgres") ||
+      length(fe) != 1L ||
+      !identical(vcov_type_req, "iid") ||
+      isTRUE(inputs[["sql_only"]]) ||
+      isTRUE(inputs[["data_only"]]) ||
+      isTRUE(inputs[["verbose"]]) ||
+      isTRUE(inputs[["has_extreme_offset"]]) ||
+      !is.null(getOption("dbreg.ap_method")) ||
+      !is.null(getOption("dbreg.ap_max_iter")) ||
+      !is.null(getOption("dbreg.ap_tol")) ||
+      !is.null(getOption("dbreg.ap_batch_size"))) {
+    return(NULL)
+  }
+  yvar = inputs[["yvar"]]
+  w_col = inputs[["weights"]]
+  all_vars = c(yvar, xvar_names)
+  all_sql = c(yvar, xvars_sql)
+  m = length(all_vars)
+  if (m > 6L) {
+    return(NULL)
+  }
+  from_statement = inputs[["from_statement"]]
+  cast_dbl = function(x) sql_cast_double(x, conn)
+  v_aliases = paste0("__v", seq_len(m))
+  base_cols = c(
+    fe[1L],
+    sprintf("%s AS %s", vapply(all_sql, cast_dbl, character(1)), v_aliases),
+    if (!is.null(w_col)) sprintf("%s AS __w_in", cast_dbl(w_col))
+  )
+
+  inner_terms = character()
+  outer_cov_terms = character()
+  cov_names = character()
+  if (is.null(w_col)) {
+    w_cnt = cast_dbl("COUNT(*)")
+    inner_terms = c(
+      "CAST(COUNT(*) AS BIGINT) AS __n",
+      paste0(w_cnt, " AS __w"),
+      "AVG(__v1) AS __ym"
+    )
+    for (i in seq_len(m)) {
+      for (j in seq_len(i)) {
+        nm = sprintf("s_%d_%d", i, j)
+        cov_names = c(cov_names, nm)
+        inner_terms = c(inner_terms, sprintf("%s * COVAR_POP(__v%d, __v%d) AS __wcv_%d_%d", w_cnt, i, j, i, j))
+        outer_cov_terms = c(outer_cov_terms, sprintf("SUM(__wcv_%d_%d) AS %s", i, j, nm))
+      }
+    }
+  } else {
+    inner_terms = c(
+      "CAST(COUNT(*) AS BIGINT) AS __n",
+      "SUM(__w_in) AS __w",
+      "SUM(__w_in * __v1) / SUM(__w_in) AS __ym"
+    )
+    for (i in seq_len(m)) {
+      for (j in seq_len(i)) {
+        nm = sprintf("s_%d_%d", i, j)
+        cov_names = c(cov_names, nm)
+        inner_terms = c(
+          inner_terms,
+          sprintf("SUM(__w_in * __v%d * __v%d) - (SUM(__w_in * __v%d) * SUM(__w_in * __v%d)) / SUM(__w_in) AS __wcv_%d_%d", i, j, i, j, i, j)
+        )
+        outer_cov_terms = c(outer_cov_terms, sprintf("SUM(__wcv_%d_%d) AS %s", i, j, nm))
+      }
+    }
+  }
+
+  sql = paste0(
+    "WITH base AS (\n  SELECT ", paste(base_cols, collapse = ", "), " ", from_statement, "\n),\n",
+    "grp AS (\n  SELECT ", paste(inner_terms, collapse = ", "), "\n  FROM base\n  GROUP BY ", fe[1L], "\n)\n",
+    "SELECT\n  CAST(SUM(__n) AS BIGINT) AS n_total,\n  CAST(COUNT(*) AS BIGINT) AS n_fe1,\n",
+    "  SUM(__w) AS sum_w,\n  SUM(__w * __ym) AS sum_wy_raw,\n  SUM(__w * __ym * __ym) AS sum_wym_sq,\n  ",
+    paste(outer_cov_terms, collapse = ",\n  "), "\nFROM grp"
+  )
+  df = tryCatch(dbGetQuery(conn, sql), error = function(e) NULL)
+  if (is.null(df) || nrow(df) != 1L) {
+    return(NULL)
+  }
+  n_total = as.numeric(df[["n_total"]])
+  n_fe1 = as.numeric(df[["n_fe1"]])
+  sum_w = as.numeric(df[["sum_w"]])
+  if (!is.finite(n_total) || n_total < 1 || !is.finite(sum_w) || sum_w <= 0) {
+    return(NULL)
+  }
+
+  cross = matrix(0, nrow = m, ncol = m, dimnames = list(all_vars, all_vars))
+  idx = 1L
+  for (i in seq_len(m)) {
+    for (j in seq_len(i)) {
+      val = as.numeric(df[[cov_names[idx]]])
+      cross[i, j] = val
+      cross[j, i] = val
+      idx = idx + 1L
+    }
+  }
+  if (any(!is.finite(cross))) {
+    return(NULL)
+  }
+
+  sum_wy_raw = as.numeric(df[["sum_wy_raw"]])
+  sum_wym_sq = as.numeric(df[["sum_wym_sq"]])
+  tss_total = cross[1L, 1L] + max(0, sum_wym_sq - (sum_wy_raw^2) / sum_w)
+
+  fit = fit_ols(cross, yvar, xvar_names, drop_collinear = TRUE, verbose = FALSE)
+  betahat = fit[["coef"]]
+  xvar_names_kept = fit[["x"]]
+  collin_vars = fit[["dropped"]]
+  p_kept = length(xvar_names_kept)
+  rss = fit[["rss"]]
+  df_fe = n_fe1
+  df_res = max(n_total - p_kept - df_fe, 1)
+
+  vcov_mat = compute_vcov(
+    vcov_type = "iid",
+    strategy = "demean",
+    XtX_inv = fit[["bread"]],
+    rss = rss,
+    df_res = df_res,
+    nobs_orig = n_total,
+    n_params = p_kept + df_fe,
+    meat = NULL
+  )
+  attr(vcov_mat, "rss") = rss
+  attr(vcov_mat, "tss") = tss_total
+
+  coeftable = gen_coeftable(betahat, vcov_mat, df_res)
+
+  list(
+    coeftable = coeftable,
+    vcov = vcov_mat,
+    fml = inputs[["fml"]],
+    yvar = yvar,
+    xvars = standardize_coef_names(xvar_names_kept),
+    collin.var = standardize_coef_names(collin_vars),
+    fe = fe,
+    weights = w_col,
+    query_string = sql,
+    nobs = 1L,
+    nobs_orig = n_total,
+    strategy = "demean",
+    compression_ratio_est = inputs[["compression_ratio_est"]],
+    df_residual = df_res,
+    n_fe_levels = n_fe1
+  )
+}
+
 #' Fast FE-only cell-moments strategy for panels with repeated FE cells
 #'
 #' Groups only by fixed effects (and cluster_var when clustered), computing
@@ -203,14 +359,20 @@ execute_cell_moments_fast = function(inputs, xvars_sql, xvar_names) {
   vcov_type_req = inputs[["vcov_type_req"]]
   if (!backend %in% c("duckdb", "spark") ||
       !length(fe) ||
+      (length(fe) == 1L && identical(vcov_type_req, "iid")) ||
       !vcov_type_req %in% c("iid", "cluster") ||
       isTRUE(inputs[["sql_only"]]) ||
       isTRUE(inputs[["data_only"]]) ||
       isTRUE(inputs[["verbose"]]) ||
+      isTRUE(inputs[["has_extreme_offset"]]) ||
       !is.null(getOption("dbreg.ap_method")) ||
       !is.null(getOption("dbreg.ap_max_iter")) ||
       !is.null(getOption("dbreg.ap_tol")) ||
       !is.null(getOption("dbreg.ap_batch_size"))) {
+    return(NULL)
+  }
+  sample_df = inputs[["sample_df"]]
+  if (!is.null(sample_df) && nrow(sample_df) < 256L) {
     return(NULL)
   }
   yvar = inputs[["yvar"]]
@@ -223,22 +385,17 @@ execute_cell_moments_fast = function(inputs, xvars_sql, xvar_names) {
     return(NULL)
   }
   from_statement = inputs[["from_statement"]]
-  n_total_est = inputs[["n_total_est"]]
-  if (is.null(n_total_est) || !is.finite(n_total_est)) {
-    n_total_est = tryCatch(
-      as.numeric(dbGetQuery(conn, paste("SELECT CAST(COUNT(*) AS BIGINT) AS n", from_statement))[["n"]]),
-      error = function(e) NA_real_
-    )
-    inputs[["n_total_est"]] = n_total_est
-  }
-  if (!is.finite(n_total_est) || n_total_est < 1000) {
-    return(NULL)
-  }
   group_cols = unique(c(fe, cluster_var))
   group_expr = paste(group_cols, collapse = ", ")
-  c_max = if (is.null(inputs[["compress_nmax"]])) 250000L else as.integer(min(inputs[["compress_nmax"]], 250000L))
-  max_ratio = if (identical(backend, "spark")) 0.85 else 0.55
-  cell_cap = min(250000L, as.integer(floor(max_ratio * n_total_est)), c_max)
+  default_cap = if (identical(backend, "spark")) 50000L else 15000L
+  c_max = if (is.null(inputs[["compress_nmax"]])) default_cap else as.integer(min(inputs[["compress_nmax"]], default_cap))
+  max_ratio = if (identical(backend, "spark")) 0.85 else 0.50
+  n_total_est = inputs[["n_total_est"]]
+  cell_cap = if (!is.null(n_total_est) && is.finite(n_total_est)) {
+    min(default_cap, as.integer(floor(max_ratio * n_total_est)), c_max)
+  } else {
+    min(default_cap, c_max)
+  }
   if (!is.finite(cell_cap) || cell_cap < 1L) {
     return(NULL)
   }
@@ -249,11 +406,6 @@ execute_cell_moments_fast = function(inputs, xvars_sql, xvar_names) {
   )
   n_cells = tryCatch(as.numeric(dbGetQuery(conn, count_sql)[["g"]]), error = function(e) NA_real_)
   if (!is.finite(n_cells) || n_cells < 1 || n_cells > cell_cap) {
-    return(NULL)
-  }
-  # Require at least 20 observations per cluster on average when cluster_var is not in fe,
-  # or at least 2x compression overall, to avoid transferring near-row-level tables on DuckDB.
-  if (identical(backend, "duckdb") && n_cells > 0.35 * n_total_est && length(fe) == 1L) {
     return(NULL)
   }
 
@@ -297,7 +449,7 @@ execute_cell_moments_fast = function(inputs, xvars_sql, xvar_names) {
 
   w = as.numeric(cells[["__w"]])
   n_total = sum(as.numeric(cells[["__n"]]))
-  if (any(!is.finite(w) | w <= 0) || !is.finite(n_total) || n_total < 1) {
+  if (any(!is.finite(w) | w <= 0) || !is.finite(n_total) || n_total < 1000 || nrow(cells) > max_ratio * n_total) {
     return(NULL)
   }
 
@@ -481,6 +633,10 @@ execute_demean_strategy = function(inputs) {
   xvar_names = sql_design[["aliases"]]
   register_factor_display(inputs, sql_design[["factor_levels"]], sql_design[["level_aliases"]], sql_design[["i_columns"]])
 
+  fast_1fe = execute_1fe_moments_fast(inputs, xvars_sql, xvar_names)
+  if (!is.null(fast_1fe)) {
+    return(fast_1fe)
+  }
   fast_cells = execute_cell_moments_fast(inputs, xvars_sql, xvar_names)
   if (!is.null(fast_cells)) {
     return(fast_cells)
@@ -499,6 +655,7 @@ execute_demean_strategy = function(inputs) {
   }
   demean_df = dbGetQuery(conn, demean_sql)
   if (data_only) {
+    demean_df[["dbreg_tss"]] = NULL
     return(demean_df)
   }
   n_total = as.numeric(demean_df[["n_total"]])
@@ -539,7 +696,8 @@ execute_demean_strategy = function(inputs) {
     meat = meat
   )
   attr(vcov_mat, "rss") = rss
-  attr(vcov_mat, "tss") = source_tss(inputs)
+  tss_inline = if ("dbreg_tss" %in% names(demean_df)) as.numeric(demean_df[["dbreg_tss"]]) else NA_real_
+  attr(vcov_mat, "tss") = if (is.finite(tss_inline)) tss_inline else source_tss(inputs)
 
   coeftable = gen_coeftable(betahat, vcov_mat, df_res)
 

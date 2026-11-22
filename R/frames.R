@@ -117,16 +117,28 @@ build_demean_frame = function(inputs, x_sql, x_names, tag = "dbreg") {
       )
     }
     if (length(fe) == 1) {
-      mean_ctes = means("group_means", "_mean", fe[1])
-      tilde = sprintf("(b.%s - gm.%s_mean) AS %s_tilde", vars, vars, vars)
-      joins = sprintf("JOIN group_means gm ON b.%s = gm.%s", fe[1], fe[1])
+      mean_ctes = c(
+        means("group_means", "_mean", fe[1]),
+        means("overall", "_o")
+      )
+      tilde = c(
+        sprintf("(b.%s - gm.%s_mean) AS %s_tilde", vars, vars, vars),
+        sprintf("(b.%s - o.%s_o) AS dbreg_y_centered", y, y)
+      )
+      joins = c(
+        sprintf("JOIN group_means gm ON b.%s = gm.%s", fe[1], fe[1]),
+        "CROSS JOIN overall o"
+      )
     } else {
       mean_ctes = c(
         means("unit_means", "_u", fe[1]),
         means("time_means", "_t", fe[2]),
         means("overall", "_o")
       )
-      tilde = sprintf("(b.%s - um.%s_u - tm.%s_t + o.%s_o) AS %s_tilde", vars, vars, vars, vars, vars)
+      tilde = c(
+        sprintf("(b.%s - um.%s_u - tm.%s_t + o.%s_o) AS %s_tilde", vars, vars, vars, vars, vars),
+        sprintf("(b.%s - o.%s_o) AS dbreg_y_centered", y, y)
+      )
       joins = c(
         sprintf("JOIN unit_means um ON b.%s = um.%s", fe[1], fe[1]),
         sprintf("JOIN time_means tm ON b.%s = tm.%s", fe[2], fe[2]),
@@ -147,6 +159,7 @@ build_demean_frame = function(inputs, x_sql, x_names, tag = "dbreg") {
     weights_expr = if (is.null(weights)) NULL else sql_weight_expr("weights")
   }
 
+  y_cent_dbl = sql_cast_double("dbreg_y_centered", conn)
   list(
     cte_sql = cte_sql,
     cte_name = "demeaned",
@@ -156,7 +169,8 @@ build_demean_frame = function(inputs, x_sql, x_names, tag = "dbreg") {
     cast = TRUE,
     prefix_terms = c(
       sql_count(conn, "n_total"),
-      vapply(seq_along(fe), function(k) sql_count(conn, sprintf("n_fe%d", k), fe[k], distinct = TRUE), character(1))
+      vapply(seq_along(fe), function(k) sql_count(conn, sprintf("n_fe%d", k), fe[k], distinct = TRUE), character(1)),
+      if (!use_ap) sql_weighted_sum(paste0("(", y_cent_dbl, ") * (", y_cent_dbl, ")"), weights_expr, "dbreg_tss")
     ),
     cleanup = cleanup
   )

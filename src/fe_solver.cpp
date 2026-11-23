@@ -321,13 +321,28 @@ static bool schur_pcg_demean(
   const int32_t* c_big = codes[big_k].data();
   const double* ih_big = inv_h[big_k].data();
 
-  // Fast Path 1 (dense-to-CSR): G_rest <= 6000 (covers both 2-FE like gravity-ppml G_rest=1000
-  // and K>=3 FE models).
-  // Fast Path 2 (sparse upper-triangular CSR): 6000 < G_rest <= 250,000 with sparse unit degrees
-  // (e.g., 10M-row 3-FE worker-firm-period cyclic graphs), avoiding scanning n rows per PCG iteration!
-  bool use_dense_csr = (G_rest > 0 && G_rest <= 6000);
+  // Fast Path 1 (dense-to-CSR): R >= 2 with G_rest <= 6000, OR R == 1 with G_rest <= 128,
+  // OR R == 1 with 128 < G_rest <= 4096 ONLY when the bipartite graph is sparse enough that
+  // Schur assembly work sum_g min(dg, G_rest)^2 / 2 <= 8 * n (prevents O(G^3) blowup on dense
+  // gravity-trade graphs where matrix-free PCG converges in ~6 iterations!).
+  bool use_dense_csr = (G_rest > 0 && ((R == 1 && G_rest <= 128) || (R >= 2 && G_rest <= 6000)));
   bool use_sparse_upper_csr = false;
   std::vector<int32_t> head;
+  if (!use_dense_csr && G_rest > 128 && G_rest <= 4096 && R == 1) {
+    head.assign(G_big + 1, 0);
+    for (size_t i = 0; i < n; ++i) head[c_big[i] + 1]++;
+    int64_t est_pairs = 0;
+    const int64_t flop_cap = static_cast<int64_t>(n) * 8LL;
+    for (size_t g = 0; g < G_big; ++g) {
+      int64_t dg = std::min<int64_t>(head[g + 1], static_cast<int64_t>(G_rest));
+      est_pairs += dg * (dg + 1) / 2;
+      if (est_pairs > flop_cap) break;
+    }
+    if (est_pairs <= flop_cap) {
+      use_dense_csr = true;
+    }
+    head.clear();
+  }
   if (!use_dense_csr && G_rest > 6000 && G_rest <= 250000) {
     head.assign(G_big + 1, 0);
     for (size_t i = 0; i < n; ++i) head[c_big[i] + 1]++;

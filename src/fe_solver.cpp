@@ -91,10 +91,11 @@ static int32_t encode_vector(SEXP vec, std::vector<int32_t>& out) {
       std::vector<int32_t> remap(static_cast<size_t>(nlevels) + 1, -1);
       for (size_t i = 0; i < n; ++i) {
         int v = p[i];
-        int32_t id = remap[v];
+        int slot = (v == NA_INTEGER || v < 1 || v > nlevels) ? 0 : v;
+        int32_t id = remap[static_cast<size_t>(slot)];
         if (id < 0) {
           id = next_id++;
-          remap[v] = id;
+          remap[static_cast<size_t>(slot)] = id;
         }
         out[i] = id;
       }
@@ -103,6 +104,22 @@ static int32_t encode_vector(SEXP vec, std::vector<int32_t>& out) {
   }
 
   size_t max_span = std::max<size_t>(n * 4, 65536);
+
+  if (TYPEOF(vec) == LGLSXP) {
+    const int* p = LOGICAL(vec);
+    int32_t remap[3] = {-1, -1, -1};
+    int32_t next_id = 0;
+    for (size_t i = 0; i < n; ++i) {
+      int slot = (p[i] == NA_LOGICAL) ? 2 : (p[i] ? 1 : 0);
+      int32_t id = remap[slot];
+      if (id < 0) {
+        id = next_id++;
+        remap[slot] = id;
+      }
+      out[i] = id;
+    }
+    return next_id;
+  }
 
   if (TYPEOF(vec) == INTSXP) {
     const int* p = INTEGER(vec);
@@ -144,12 +161,14 @@ static int32_t encode_vector(SEXP vec, std::vector<int32_t>& out) {
         if (p64[i] < min_v) min_v = p64[i];
         if (p64[i] > max_v) max_v = p64[i];
       }
-      uint64_t span = (max_v >= min_v) ? (static_cast<uint64_t>(max_v - min_v) + 1ULL) : (max_span + 1ULL);
-      if (span > 0 && span <= max_span) {
-        std::vector<int32_t> remap(static_cast<size_t>(span), -1);
+      uint64_t diff = static_cast<uint64_t>(max_v) - static_cast<uint64_t>(min_v);
+      if (max_v >= min_v && diff < static_cast<uint64_t>(max_span)) {
+        size_t span = static_cast<size_t>(diff) + 1;
+        std::vector<int32_t> remap(span, -1);
         int32_t next_id = 0;
+        uint64_t umin = static_cast<uint64_t>(min_v);
         for (size_t i = 0; i < n; ++i) {
-          size_t idx = static_cast<size_t>(p64[i] - min_v);
+          size_t idx = static_cast<size_t>(static_cast<uint64_t>(p64[i]) - umin);
           int32_t id = remap[idx];
           if (id < 0) {
             id = next_id++;
@@ -168,17 +187,17 @@ static int32_t encode_vector(SEXP vec, std::vector<int32_t>& out) {
       return next_id;
     }
 
-    // Check if double column contains contiguous integer IDs
+    // Check if double column contains contiguous finite integer IDs (within safe 52-bit range)
     double min_d = p[0], max_d = p[0];
-    bool all_int = true;
-    for (size_t i = 0; i < n; ++i) {
+    bool all_int = std::isfinite(min_d) && std::abs(min_d) < 4.5e15 && (min_d == std::floor(min_d));
+    for (size_t i = 1; all_int && i < n; ++i) {
       double v = p[i];
-      if (v < min_d) min_d = v;
-      if (v > max_d) max_d = v;
-      if (v != std::floor(v)) {
+      if (!std::isfinite(v) || std::abs(v) >= 4.5e15 || v != std::floor(v)) {
         all_int = false;
         break;
       }
+      if (v < min_d) min_d = v;
+      if (v > max_d) max_d = v;
     }
     if (all_int && max_d >= min_d && (max_d - min_d) < static_cast<double>(max_span)) {
       int64_t min_v = static_cast<int64_t>(min_d);
@@ -343,7 +362,7 @@ static bool schur_pcg_demean(
     }
     head.clear();
   }
-  if (!use_dense_csr && G_rest > 6000 && G_rest <= 250000) {
+  if (!use_dense_csr && G_rest > 4096 && G_rest <= 250000) {
     head.assign(G_big + 1, 0);
     for (size_t i = 0; i < n; ++i) head[c_big[i] + 1]++;
     int64_t est_pairs = 0;
@@ -360,7 +379,6 @@ static bool schur_pcg_demean(
       head.clear();
     }
   }
-  bool use_assembled_csr = use_dense_csr || use_sparse_upper_csr;
   std::vector<int32_t> S_p;
   std::vector<int32_t> S_j;
   std::vector<double> S_x;
@@ -975,6 +993,8 @@ SEXP dbreg_fe_demean_cpp(SEXP yx_list, SEXP fe_list, SEXP w_sexp, SEXP cl_sexp,
   int threads = std::max(1, Rf_asInteger(threads_sexp));
 
   auto* st = new DemeanState();
+  SEXP state_ptr = PROTECT(R_MakeExternalPtr(st, R_NilValue, R_NilValue));
+  R_RegisterCFinalizerEx(state_ptr, finalize_state, TRUE);
   st->n = n;
   st->M = M;
   st->Y.resize(n * M);
@@ -987,7 +1007,6 @@ SEXP dbreg_fe_demean_cpp(SEXP yx_list, SEXP fe_list, SEXP w_sexp, SEXP cl_sexp,
       double* dst = st->Y.data() + m * n;
       for (size_t i = 0; i < n; ++i) dst[i] = static_cast<double>(p[i]);
     } else {
-      delete st;
       Rf_error("Outcome and regressor columns must be numeric.");
     }
   }
@@ -998,9 +1017,11 @@ SEXP dbreg_fe_demean_cpp(SEXP yx_list, SEXP fe_list, SEXP w_sexp, SEXP cl_sexp,
     st->w.resize(n);
     if (TYPEOF(w_sexp) == REALSXP) {
       std::memcpy(st->w.data(), REAL(w_sexp), n * sizeof(double));
-    } else {
+    } else if (TYPEOF(w_sexp) == INTSXP) {
       const int* p = INTEGER(w_sexp);
       for (size_t i = 0; i < n; ++i) st->w[i] = static_cast<double>(p[i]);
+    } else {
+      Rf_error("Weights column must be numeric.");
     }
     w_ptr = st->w.data();
   }
@@ -1126,9 +1147,6 @@ SEXP dbreg_fe_demean_cpp(SEXP yx_list, SEXP fe_list, SEXP w_sexp, SEXP cl_sexp,
 
   SEXP levels_sexp = PROTECT(Rf_allocVector(REALSXP, static_cast<R_xlen_t>(K)));
   for (size_t k = 0; k < K; ++k) REAL(levels_sexp)[k] = static_cast<double>(sizes[k]);
-
-  SEXP state_ptr = PROTECT(R_MakeExternalPtr(st, R_NilValue, R_NilValue));
-  R_RegisterCFinalizerEx(state_ptr, finalize_state, TRUE);
 
   SEXP out = PROTECT(Rf_allocVector(VECSXP, 8));
   SEXP names = PROTECT(Rf_allocVector(STRSXP, 8));
@@ -1529,8 +1547,6 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
   std::vector<double> z_resid(na, 0.0);
   size_t M_work = P + 1;
   std::vector<double> Y_work(na * M_work, 0.0);
-  std::vector<double> X_tilde_warm(na * P, 0.0);
-  bool has_warm_x = false;
 
   std::vector<double> beta(P, 0.0);
   std::vector<double> XtWX_inv;
@@ -1618,15 +1634,18 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
     }
     dev_old = dev_new;
 
-    // CGZ iterative separation detection for high-order/joint separation in HDFE Poisson & Binomial
+    // Conservative divergence-based separation detection for high-order/joint separation
+    // Only prunes observations whose eta has monotonically diverged past extreme bounds
+    // (mu < 1.5e-8 or 1 - mu < 3.7e-11) with active outward movement (|delta_eta| > 0.25).
     if (fixef_rm_perfect && K > 0 && (family_code == 1 || is_binomial) &&
-        it >= 5 && sep_rounds < 20 && !(rel_change < tol && max_db < tol * 10.0)) {
-      const double eta_lo = (family_code == 4) ? -5.0 : -11.0;
-      const double eta_hi = (family_code == 4) ? 5.0 : ((family_code == 5) ? 2.4 : 11.0);
+        it >= 8 && sep_rounds < 15 && !(rel_change < tol && max_db < tol * 10.0)) {
+      const double eta_lo = (family_code == 4) ? -7.5 : -18.0;
+      const double eta_hi = (family_code == 4) ? 7.5 : ((family_code == 5) ? 3.2 : 18.0);
       size_t n_sep_now = 0;
       for (size_t i = 0; i < na; ++i) {
-        bool sep = (y[i] <= 0.0 && eta[i] < eta_lo) ||
-                   (is_binomial && y[i] >= 1.0 && eta[i] > eta_hi);
+        double de = eta[i] - eta_prev[i];
+        bool sep = (y[i] <= 0.0 && eta[i] < eta_lo && de < -0.25) ||
+                   (is_binomial && y[i] >= 1.0 && eta[i] > eta_hi && de > 0.25);
         if (sep) {
           keep_row[active_idx[i]] = 0;
           n_sep_now++;

@@ -388,7 +388,8 @@ execute_1fe_moments_fast = function(inputs, xvars_sql, xvar_names) {
       inner_terms = c(
         "CAST(COUNT(*) AS BIGINT) AS __n",
         paste0(w_cnt, " AS __w"),
-        "AVG(__v1) AS __ym"
+        "AVG(__v1) AS __ym",
+        vapply(seq_len(m), function(i) sprintf("SUM(__v%d * __v%d) AS __rss_%d", i, i, i), character(1))
       )
       for (i in seq_len(m)) {
         for (j in seq_len(i)) {
@@ -402,7 +403,8 @@ execute_1fe_moments_fast = function(inputs, xvars_sql, xvar_names) {
       inner_terms = c(
         "CAST(COUNT(*) AS BIGINT) AS __n",
         "SUM(__w_in) AS __w",
-        "SUM(__w_in * __v1) / SUM(__w_in) AS __ym"
+        "SUM(__w_in * __v1) / SUM(__w_in) AS __ym",
+        vapply(seq_len(m), function(i) sprintf("SUM(__w_in * __v%d * __v%d) AS __rss_%d", i, i, i), character(1))
       )
       for (i in seq_len(m)) {
         for (j in seq_len(i)) {
@@ -416,13 +418,14 @@ execute_1fe_moments_fast = function(inputs, xvars_sql, xvar_names) {
         }
       }
     }
+    outer_rss_terms = vapply(seq_len(m), function(i) sprintf("SUM(__rss_%d) AS raw_ss_%d", i, i), character(1))
 
     sql = paste0(
       "WITH base AS (\n  SELECT ", paste(base_cols, collapse = ", "), " ", from_statement, "\n),\n",
       "grp AS (\n  SELECT ", paste(inner_terms, collapse = ", "), "\n  FROM base\n  GROUP BY ", fe[1L], "\n)\n",
       "SELECT\n  CAST(SUM(__n) AS BIGINT) AS n_total,\n  CAST(COUNT(*) AS BIGINT) AS n_fe1,\n",
       "  SUM(__w) AS sum_w,\n  SUM(__w * __ym) AS sum_wy_raw,\n  SUM(__w * __ym * __ym) AS sum_wym_sq,\n  ",
-      paste(outer_cov_terms, collapse = ",\n  "), "\nFROM grp"
+      paste(c(outer_rss_terms, outer_cov_terms), collapse = ",\n  "), "\nFROM grp"
     )
     df = tryCatch(dbGetQuery(conn, sql), error = function(e) NULL)
     if (is.null(df) || nrow(df) != 1L) {
@@ -448,9 +451,9 @@ execute_1fe_moments_fast = function(inputs, xvars_sql, xvar_names) {
     if (any(!is.finite(cross))) {
       return(NULL)
     }
-    max_diag = max(diag(cross), 1e-30)
     for (i in 2:m) {
-      if (cross[i, i] <= 1e-11 * max_diag) {
+      col_raw_ss = max(as.numeric(df[[sprintf("raw_ss_%d", i)]]), 1e-30)
+      if (cross[i, i] <= 1e-11 * col_raw_ss) {
         cross[i, ] = 0.0
         cross[, i] = 0.0
       }
@@ -1222,7 +1225,21 @@ execute_compress_strategy = function(inputs) {
   if (verbose) {
     message(if (!is.null(weights)) "[dbreg] Executing weighted compress strategy SQL\n" else "[dbreg] Executing compress strategy SQL\n")
   }
-  compressed_dat = decode_compressed_moments(dbGetQuery(conn, query_string))
+  exec_sql = query_string
+  prefix_guarded = isTRUE(inputs[["compress_prefix_fastpath"]]) && !data_only
+  if (prefix_guarded) {
+    c_cap = as.integer(inputs[["compress_nmax"]])
+    exec_sql = sql_limit(query_string, c_cap + 1L, detect_backend(conn)[["name"]])
+  }
+  compressed_dat = decode_compressed_moments(dbGetQuery(conn, exec_sql))
+  if (prefix_guarded && nrow(compressed_dat) > as.integer(inputs[["compress_nmax"]])) {
+    inputs[["compress_prefix_fastpath"]] = FALSE
+    if (length(fe) > 0L) {
+      return(execute_demean_strategy(inputs))
+    } else {
+      return(execute_moments_strategy(inputs))
+    }
+  }
   nobs_orig = sum(compressed_dat[["n"]])
   nobs_comp = nrow(compressed_dat)
   compression_ratio = nobs_comp / max(nobs_orig, 1)

@@ -962,6 +962,7 @@ choose_strategy = function(inputs) {
             return(comp_rat)
           }
           if (pre_ratio <= min(compress_ratio * 0.5, 0.25)) {
+            inputs[["compress_prefix_fastpath"]] = TRUE
             comp_rat = pre_ratio
             attr(comp_rat, "comp_size") = g_pre
             return(comp_rat)

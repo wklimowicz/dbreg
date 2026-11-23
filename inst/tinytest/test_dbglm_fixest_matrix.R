@@ -1,0 +1,111 @@
+# Exhaustive fixest parity & P0 regression test matrix for dbglm() and dbreg()
+library(tinytest)
+library(dbreg)
+library(fixest)
+
+set.seed(2026)
+
+# ---------------------------------------------------------------------------
+# 1. P0 #1: Discrete 0-FE HC1 & Cluster SEs in dbglm() vs fixest::feglm()
+#    (Must NOT use compressed cell-clustered meat for row-level HC1!)
+# ---------------------------------------------------------------------------
+n <- 2000L
+df_disc <- data.frame(
+  x1 = sample(0:3, n, replace = TRUE),
+  x2 = sample(c(0, 1), n, replace = TRUE),
+  cl = rep(1:40, length.out = n)
+)
+df_disc$y_bin <- rbinom(n, 1L, 1 / (1 + exp(-(-0.4 + 0.35 * df_disc$x1 - 0.5 * df_disc$x2))))
+df_disc$y_pois <- rpois(n, exp(0.2 + 0.3 * df_disc$x1 - 0.25 * df_disc$x2))
+df_disc$y_gaus <- 1.5 + 0.8 * df_disc$x1 - 1.2 * df_disc$x2 + rnorm(n, 0, 2.0)
+
+for (fam_spec in list(
+  list(y = "y_bin", fam = binomial("logit")),
+  list(y = "y_bin", fam = binomial("probit")),
+  list(y = "y_bin", fam = binomial("cloglog")),
+  list(y = "y_pois", fam = poisson("log")),
+  list(y = "y_gaus", fam = gaussian("identity"))
+)) {
+  fml <- as.formula(paste(fam_spec$y, "~ x1 + x2"))
+  for (v in list("iid", "hc1", ~cl)) {
+    fx_v <- if (identical(v, "hc1")) "hetero" else v
+    fx_ssc <- if (identical(v, "iid")) ssc(K.adj = FALSE) else ssc(K.adj = TRUE)
+    fx <- feglm(fml, data = df_disc, family = fam_spec$fam, vcov = fx_v, ssc = fx_ssc, glm.tol = 1e-10)
+    db <- dbglm(fml, data = df_disc, family = fam_spec$fam, vcov = v)
+    expect_equal(as.numeric(coef(db)), as.numeric(coef(fx)), tolerance = 1e-6)
+    expect_equal(as.numeric(sqrt(diag(vcov(db)))), as.numeric(se(fx)), tolerance = 1e-4)
+    if (identical(v, "iid")) {
+      # P0 #2: Exact row-level logLik, AIC, and deviance across compress / demean / moments
+      ref_glm <- glm(fml, data = df_disc, family = fam_spec$fam)
+      expect_equal(as.numeric(logLik(db)), as.numeric(logLik(ref_glm)), tolerance = 1e-5)
+      expect_equal(AIC(db), AIC(ref_glm), tolerance = 1e-4)
+      # P1: confint.dbglm matches normal (non-Gaussian) / t (Gaussian) intervals
+      ci_db <- confint(db)
+      ci_fx <- as.matrix(confint(fx))
+      expect_equal(as.numeric(ci_db), as.numeric(ci_fx), tolerance = 1e-4)
+    }
+  }
+}
+
+# Explicit Poisson moments logLik / AIC parity vs stats::glm
+glm_p <- glm(y_pois ~ x1 + x2, data = df_disc, family = poisson())
+db_pm <- dbglm(y_pois ~ x1 + x2, data = df_disc, family = poisson(), strategy = "moments")
+expect_equal(as.numeric(logLik(db_pm)), as.numeric(logLik(glm_p)), tolerance = 1e-6)
+expect_equal(AIC(db_pm), AIC(glm_p), tolerance = 1e-5)
+
+# ---------------------------------------------------------------------------
+# 2. P0 #3: execute_1fe_moments_fast (m <= 6) with huge y scale vs 0/1 x
+#    (Must NOT falsely drop small-scale regressor!)
+# ---------------------------------------------------------------------------
+df_scale <- data.frame(
+  fe1 = rep(1:50, each = 40),
+  x_bin = rep(c(0, 1), times = 1000)
+)
+df_scale$y <- 1e7 + 5e6 * sin(df_scale$fe1) + 2500 * df_scale$x_bin + rnorm(2000, 0, 1e6)
+fx_sc <- feols(y ~ x_bin | fe1, data = df_scale, vcov = "iid")
+db_sc <- dbreg(y ~ x_bin | fe1, data = df_scale, vcov = "iid")
+expect_equal(length(db_sc$collin.var), 0L)
+expect_equal(as.numeric(coef(db_sc)), as.numeric(coef(fx_sc)), tolerance = 1e-6)
+expect_equal(as.numeric(sqrt(diag(vcov(db_sc)))), as.numeric(se(fx_sc)), tolerance = 1e-5)
+
+# ---------------------------------------------------------------------------
+# 3. P0 #4: Rare-event non-separated panel under fixef_rm = "perfect_fit"
+#    (Must NOT falsely drop valid rare-event rows!)
+# ---------------------------------------------------------------------------
+df_rare <- data.frame(
+  u = rep(1:20, each = 100),
+  t = rep(1:10, times = 200),
+  x1 = rnorm(2000)
+)
+# Ensure every FE level has at least 1 event and 1 non-event, with some very small mu_i
+df_rare$y <- rbinom(2000, 1L, plogis(-4.5 + 1.5 * df_rare$x1 + 0.5 * sin(df_rare$u)))
+for (g in 1:20) {
+  idx <- which(df_rare$u == g)
+  if (sum(df_rare$y[idx]) == 0) df_rare$y[idx[1]] <- 1L
+}
+for (tt in 1:10) {
+  idx <- which(df_rare$t == tt)
+  if (sum(df_rare$y[idx]) == 0) df_rare$y[idx[1]] <- 1L
+}
+fx_rare <- feglm(y ~ x1 | u + t, data = df_rare, family = binomial("cloglog"), glm.tol = 1e-10)
+db_rare <- dbglm(y ~ x1 | u + t, data = df_rare, family = binomial("cloglog"), fixef_rm = "perfect_fit")
+expect_equal(nobs(db_rare), fx_rare$nobs)
+expect_equal(as.numeric(coef(db_rare)), as.numeric(coef(fx_rare)), tolerance = 1e-5)
+
+# ---------------------------------------------------------------------------
+# 4. P0 #5: C++ encode_vector with factor NA / logical FE (no crash / UB)
+# ---------------------------------------------------------------------------
+df_na_fe <- data.frame(
+  y = rnorm(200),
+  x1 = rnorm(200),
+  fe1 = factor(rep(1:10, each = 20)),
+  fe2 = rep(c(TRUE, FALSE), times = 100)
+)
+df_na_fe$fe1[1:3] <- NA
+db_na_ok <- dbreg(y ~ x1 | fe1 + fe2, data = df_na_fe, drop_missings = TRUE)
+expect_equal(nobs(db_na_ok), 197)
+
+# ---------------------------------------------------------------------------
+# 5. P1: Intercept-only y ~ 1 cleanly rejected by formula parser (matching dbreg)
+# ---------------------------------------------------------------------------
+expect_error(dbglm(y_bin ~ 1, data = df_disc, family = binomial("logit")), "No regressors")

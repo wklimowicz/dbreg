@@ -50,7 +50,6 @@ resolve_dbglm_family = function(family) {
     family = switch(
       fam_str,
       "poisson" = stats::poisson(),
-      "quasipoisson" = stats::poisson(),
       "binomial" = stats::binomial(),
       "logit" = stats::binomial(link = "logit"),
       "probit" = stats::binomial(link = "probit"),
@@ -67,15 +66,15 @@ resolve_dbglm_family = function(family) {
   }
   fam_name = tolower(family[["family"]])
   link_name = tolower(family[["link"]])
-  family_code = if (fam_name %in% c("poisson", "quasipoisson") && link_name == "log") {
+  family_code = if (fam_name == "poisson" && link_name == "log") {
     1L
-  } else if (fam_name %in% c("binomial", "quasibinomial") && link_name == "logit") {
+  } else if (fam_name == "binomial" && link_name == "logit") {
     2L
   } else if (fam_name == "gaussian" && link_name == "identity") {
     3L
-  } else if (fam_name %in% c("binomial", "quasibinomial") && link_name == "probit") {
+  } else if (fam_name == "binomial" && link_name == "probit") {
     4L
-  } else if (fam_name %in% c("binomial", "quasibinomial") && link_name == "cloglog") {
+  } else if (fam_name == "binomial" && link_name == "cloglog") {
     5L
   } else {
     stop(
@@ -208,7 +207,7 @@ dbglm = function(
   vcov = "iid",
   cluster = NULL,
   ssc = c("nested", "full", "none"),
-  fixef_rm = c("none", "perfect_fit", "singletons", "both"),
+  fixef_rm = c("none", "perfect_fit"),
   strategy = c("auto", "compress", "moments", "demean"),
   compress_ratio = NULL,
   compress_nmax = 250000L,
@@ -361,10 +360,13 @@ execute_dbglm_fit = function(inputs, xvars_sql, xvar_names) {
   if (!is.finite(threads) || threads < 1L) threads = 4L
 
   # 1. Try 1-query SQL sufficient-statistic cell compression ("compress")
-  # Applies to both 0-FE and K-FE models whenever cells repeat!
+  # Exact for IID non-Gaussian (Poisson / Binomial) models without offsets;
+  # HC1/cluster and Gaussian need row-level residuals or within-cell y^2.
   try_compress = strategy %in% c("auto", "compress", "demean") &&
+                 family_code != 3L &&
                  is.null(offset) &&
-                 (vcov_type_req == "iid" || (vcov_type_req == "hc1" && length(fe) == 0L))
+                 vcov_type_req == "iid" &&
+                 (length(xvar_names) > 0L || length(fe) > 0L)
   if (try_compress) {
     comp_res = execute_dbglm_compress(inputs, xvars_sql, xvar_names, threads)
     if (!is.null(comp_res)) {
@@ -379,6 +381,20 @@ execute_dbglm_fit = function(inputs, xvars_sql, xvar_names) {
   # run 1-pass-per-iteration SQL sufficient-statistic IRLS!
   if (length(fe) == 0L && (identical(strategy, "moments") || !identical(backend, "duckdb"))) {
     return(execute_dbglm_sql_moments(inputs, xvars_sql, xvar_names))
+  }
+
+  # Guard remote backends against unbounded full-table pulls for HDFE models
+  if (!identical(backend, "duckdb") && !isTRUE(inputs[["sql_only"]]) && !isTRUE(inputs[["data_only"]])) {
+    cnt_df = tryCatch(dbGetQuery(conn, paste("SELECT CAST(COUNT(*) AS BIGINT) AS n", from_statement)), error = function(e) NULL)
+    if (!is.null(cnt_df) && as.numeric(cnt_df[["n"]]) > 1000000) {
+      stop(
+        sprintf(
+          "[dbglm] Non-compressible HDFE GLM on remote backend '%s' has %s rows (> 1,000,000 limit for client-side C++ IRLS).",
+          backend, format(as.numeric(cnt_df[["n"]]), big.mark = ",")
+        ),
+        call. = FALSE
+      )
+    }
   }
 
   # 3. Row-level C++17 / OpenMP HDFE-IRLS solver
@@ -481,23 +497,29 @@ execute_dbglm_compress = function(inputs, xvars_sql, xvar_names, threads = 4L) {
         " FROM (", sql_limit(base_subq, 4096L, backend), ") s) t"
       )
       g_probe = tryCatch(as.numeric(dbGetQuery(conn, probe_sql)[["g"]]), error = function(e) NA_real_)
-      if (!is.finite(g_probe) || g_probe >= 4096L) {
+      if (!is.finite(g_probe) || g_probe > 3500L) {
         return(NULL)
       }
     }
   }
 
+  fam_code = inputs[["fam_info"]][["code"]]
+  want_pois_ll = (fam_code == 1L && identical(backend, "duckdb"))
   agg_terms = if (is.null(weights)) {
     c(
       "CAST(COUNT(*) AS BIGINT) AS __n",
       paste0(cast_dbl("COUNT(*)"), " AS __w"),
-      "AVG(__y_in) AS __y"
+      "AVG(__y_in) AS __y",
+      if (want_pois_ll) "SUM(LGAMMA(__y_in + 1.0)) AS __lgamma_y",
+      if (want_pois_ll) "SUM(CASE WHEN __y_in > 0 THEN __y_in * LN(__y_in) ELSE 0.0 END) AS __ylny"
     )
   } else {
     c(
       "CAST(COUNT(*) AS BIGINT) AS __n",
       "SUM(__w_in) AS __w",
-      "SUM(__w_in * __y_in) / SUM(__w_in) AS __y"
+      "SUM(__w_in * __y_in) / SUM(__w_in) AS __y",
+      if (want_pois_ll) "SUM(__w_in * LGAMMA(__y_in + 1.0)) AS __lgamma_y",
+      if (want_pois_ll) "SUM(__w_in * CASE WHEN __y_in > 0 THEN __y_in * LN(__y_in) ELSE 0.0 END) AS __ylny"
     )
   }
 
@@ -552,7 +574,28 @@ execute_dbglm_compress = function(inputs, xvars_sql, xvar_names, threads = 4L) {
   )
 
   keep_mask = res[["keep_row"]]
-  n_active = if (!is.null(keep_mask)) sum(as.numeric(cells[["__n"]])[as.logical(keep_mask)]) else n_total
+  keep_idx = if (!is.null(keep_mask)) which(as.logical(keep_mask)) else seq_len(nrow(cells))
+  n_active = sum(as.numeric(cells[["__n"]])[keep_idx])
+
+  # Reconcile cell-grouped deviance/logLik to exact row-level values
+  if (fam_code %in% c(2L, 4L, 5L)) {
+    # Row-level Bernoulli deviance = -2 * logLik; null deviance from global p0
+    res[["deviance"]] = -2.0 * as.numeric(res[["loglik"]])
+    sw = sum(as.numeric(cells[["__w"]])[keep_idx])
+    swy = sum(as.numeric(cells[["__w"]])[keep_idx] * as.numeric(cells[["__y"]])[keep_idx])
+    p0 = min(max(swy / max(sw, 1e-30), 1e-15), 1 - 1e-15)
+    res[["null_deviance"]] = -2.0 * (swy * log(p0) + (sw - swy) * log(1 - p0))
+  } else if (fam_code == 1L && want_pois_ll && "__lgamma_y" %in% names(cells)) {
+    wc = as.numeric(cells[["__w"]])[keep_idx]
+    yc = as.numeric(cells[["__y"]])[keep_idx]
+    cell_lgamma = sum(wc * lgamma(yc + 1.0))
+    row_lgamma = sum(as.numeric(cells[["__lgamma_y"]])[keep_idx])
+    res[["loglik"]] = as.numeric(res[["loglik"]]) + cell_lgamma - row_lgamma
+    cell_ylny = sum(wc * ifelse(yc > 0, yc * log(pmax(yc, 1e-30)), 0.0))
+    row_ylny = sum(as.numeric(cells[["__ylny"]])[keep_idx])
+    res[["deviance"]] = as.numeric(res[["deviance"]]) + 2.0 * (row_ylny - cell_ylny)
+    res[["null_deviance"]] = as.numeric(res[["null_deviance"]]) + 2.0 * (row_ylny - cell_ylny)
+  }
 
   finalize_cpp_glm_output(
     res = res,
@@ -583,10 +626,11 @@ execute_dbglm_sql_moments = function(inputs, xvars_sql, xvar_names) {
   ssc_parsed = inputs[["ssc_parsed"]]
 
   cast_dbl = function(x) sql_cast_double(x, conn)
-  x_cols = paste0("__x", seq_along(xvar_names))
+  x_cols = if (length(xvar_names)) paste0("__x", seq_along(xvar_names)) else character(0)
+  x_sel_prefix = if (length(x_cols)) paste0(paste(x_cols, collapse = ", "), ", ") else ""
   base_cols = c(
     paste0(cast_dbl(yvar), " AS __y"),
-    sprintf("%s AS %s", vapply(xvars_sql, cast_dbl, character(1)), x_cols),
+    if (length(x_cols)) sprintf("%s AS %s", vapply(xvars_sql, cast_dbl, character(1)), x_cols),
     if (!is.null(weights)) paste0(cast_dbl(weights), " AS __w") else "1.0 AS __w",
     if (!is.null(offset)) paste0(cast_dbl(offset), " AS __off") else "0.0 AS __off",
     if (!is.null(cluster_var)) paste0(cluster_var, " AS __cl")
@@ -696,8 +740,8 @@ execute_dbglm_sql_moments = function(inputs, xvars_sql, xvar_names) {
       }
     }
     step_sql = paste0(
-      base_cte, ",\nwork_eta AS (\n  SELECT ", paste(x_cols, collapse = ", "),
-      ", __y, __w, ", eta_clamped, " AS __eta FROM base\n),\n",
+      base_cte, ",\nwork_eta AS (\n  SELECT ", x_sel_prefix,
+      "__y, __w, ", eta_clamped, " AS __eta FROM base\n),\n",
       "work0 AS (\n  SELECT *, ", mu_sql, " AS __mu FROM work_eta\n),\n",
       "work AS (\n  SELECT *, ", w_irls_sql, " AS __wi, ", s_sql, " AS __s FROM work0\n)\n",
       "SELECT ", dev_sql, ", ", paste(c(grad_terms, info_terms), collapse = ", "), " FROM work"
@@ -778,8 +822,8 @@ execute_dbglm_sql_moments = function(inputs, xvars_sql, xvar_names) {
     }
     cl_sel = if (!is.null(cluster_var)) ", __cl" else ""
     work_prefix = paste0(
-      base_cte, ",\nwork_eta AS (\n  SELECT ", paste(x_cols, collapse = ", "),
-      ", __y, __w", cl_sel, ", ", eta_c_f, " AS __eta FROM base\n),\n",
+      base_cte, ",\nwork_eta AS (\n  SELECT ", x_sel_prefix,
+      "__y, __w", cl_sel, ", ", eta_c_f, " AS __eta FROM base\n),\n",
       "work0 AS (\n  SELECT *, ", mu_f, " AS __mu FROM work_eta\n),\n",
       "work AS (\n  SELECT *, ", s_f, " AS __s FROM work0\n)"
     )
@@ -831,6 +875,23 @@ execute_dbglm_sql_moments = function(inputs, xvars_sql, xvar_names) {
   )
   coeftable = gen_coeftable_glm(betahat, vcov_mat, df_res, family_code)
 
+  pois_loglik = NA_real_
+  if (family_code == 1L) {
+    sat_df = tryCatch(
+      dbGetQuery(
+        conn,
+        paste0(
+          base_cte,
+          "\nSELECT SUM(__w * (CASE WHEN __y > 0 THEN __y * LN(__y) ELSE 0.0 END - __y - LGAMMA(__y + 1.0))) AS sat_ll FROM base"
+        )
+      ),
+      error = function(e) NULL
+    )
+    if (!is.null(sat_df) && is.finite(as.numeric(sat_df[["sat_ll"]]))) {
+      pois_loglik = as.numeric(sat_df[["sat_ll"]]) - 0.5 * dev_old
+    }
+  }
+
   list(
     coeftable = coeftable,
     vcov = vcov_mat,
@@ -849,7 +910,7 @@ execute_dbglm_sql_moments = function(inputs, xvars_sql, xvar_names) {
     } else if (family_code == 3L) {
       -0.5 * sum_w * (log(2 * pi) + 1 + log(max(dev_old / max(sum_w, 1), 1e-300)))
     } else {
-      -0.5 * dev_old
+      pois_loglik
     },
     iterations = it,
     converged = converged,
@@ -919,7 +980,7 @@ finalize_cpp_glm_output = function(res, inputs, all_x_names, n_total, n_rows_sql
     yvar = inputs[["yvar"]],
     xvars = standardize_coef_names(setdiff(kept_names, "(Intercept)")),
     collin.var = standardize_coef_names(dropped_names),
-    fe = fe,
+    fe = if (length(fe) > 0L) fe else NULL,
     weights = inputs[["weights"]],
     offset = inputs[["offset"]],
     family = inputs[["fam_info"]][["family_obj"]],
@@ -1117,6 +1178,39 @@ predict.dbglm = function(object, newdata = NULL, type = c("link", "response"), .
     return(object[["family"]][["linkinv"]](eta))
   }
   eta
+}
+
+#' Confidence intervals for dbglm objects
+#'
+#' Uses normal (`qnorm`) quantiles for non-Gaussian GLMs (Poisson, Binomial)
+#' and Student-t (`qt`) quantiles for Gaussian models.
+#'
+#' @param object A `dbglm` object.
+#' @param parm Parameter specification (names or indices).
+#' @param level Confidence level strictly between 0 and 1 (default `0.95`).
+#' @param ... Additional arguments (currently unused).
+#' @return A matrix with lower and upper confidence bounds.
+#' @importFrom stats qnorm qt
+#' @export
+confint.dbglm = function(object, parm, level = 0.95, ...) {
+  validate_confidence_level(level)
+  ct = object[["coeftable"]]
+  cf = ct[, "estimate"]
+  ses = ct[, "std.error"]
+  fam_name = if (!is.null(object[["family"]])) tolower(object[["family"]][["family"]]) else ""
+  a = (1 - level) / 2
+  crit = if (identical(fam_name, "gaussian")) {
+    stats::qt(1 - a, max(object[["df_residual"]], 1))
+  } else {
+    stats::qnorm(1 - a)
+  }
+  ci = cbind(cf - crit * ses, cf + crit * ses)
+  rownames(ci) = rownames(ct)
+  colnames(ci) = sprintf("%.1f %%", 100 * c(a, 1 - a))
+  if (!missing(parm)) {
+    ci = ci[parm, , drop = FALSE]
+  }
+  ci
 }
 
 #' Glance tidier for dbglm objects

@@ -16,7 +16,7 @@ dbglm(
   vcov = "iid",
   cluster = NULL,
   ssc = c("nested", "full", "none"),
-  fixef_rm = c("none", "perfect_fit", "singletons", "both"),
+  fixef_rm = c("none", "perfect_fit"),
   strategy = c("auto", "compress", "moments", "demean"),
   compress_ratio = NULL,
   compress_nmax = 250000L,

@@ -592,7 +592,7 @@ execute_cell_moments_fast = function(inputs, xvars_sql, xvar_names) {
   from_statement = inputs[["from_statement"]]
   group_cols = unique(c(fe, cluster_var))
   group_expr = paste(group_cols, collapse = ", ")
-  default_cap = if (identical(backend, "spark")) 50000L else 15000L
+  default_cap = if (identical(backend, "spark")) 200000L else 15000L
   c_max = if (is.null(inputs[["compress_nmax"]])) default_cap else as.integer(min(inputs[["compress_nmax"]], default_cap))
   max_ratio = if (identical(backend, "spark")) 0.85 else 0.50
   n_total_est = inputs[["n_total_est"]]
@@ -604,26 +604,18 @@ execute_cell_moments_fast = function(inputs, xvars_sql, xvar_names) {
   if (!is.finite(cell_cap) || cell_cap < 1L) {
     return(NULL)
   }
-  if (identical(backend, "duckdb")) {
+  if (backend %in% c("duckdb", "spark")) {
     # Fast 4096-row prefix probe: putting LIMIT inside the subquery prevents
-    # DuckDB from scanning/hashing the entire table when cells do not repeat.
+    # scanning/hashing the entire table when every row is a unique cell.
     probe_sql = paste0(
       "SELECT CAST(COUNT(*) AS BIGINT) AS g FROM (SELECT DISTINCT ", group_expr,
       " FROM (", sql_limit(paste("SELECT", group_expr, from_statement), 4096L, backend), ") s) t"
     )
     g_probe = tryCatch(as.numeric(dbGetQuery(conn, probe_sql)[["g"]]), error = function(e) NA_real_)
-    if (!is.finite(g_probe) || g_probe > 2048) {
+    probe_max = if (identical(backend, "spark")) 4090L else 2048L
+    if (!is.finite(g_probe) || g_probe > probe_max) {
       return(NULL)
     }
-  }
-  count_sql = paste0(
-    "SELECT CAST(COUNT(*) AS BIGINT) AS g FROM (",
-    sql_limit(paste("SELECT DISTINCT", group_expr, from_statement), cell_cap + 1L, backend),
-    ") t"
-  )
-  n_cells = tryCatch(as.numeric(dbGetQuery(conn, count_sql)[["g"]]), error = function(e) NA_real_)
-  if (!is.finite(n_cells) || n_cells < 1 || n_cells > cell_cap) {
-    return(NULL)
   }
 
   mean_cols = paste0("__cm_", seq_len(m))
@@ -654,15 +646,20 @@ execute_cell_moments_fast = function(inputs, xvars_sql, xvar_names) {
       }
     }
   }
-  cell_sql = paste0(
-    "SELECT ", group_expr, ", ", n_select, ", ", w_select, ", ",
-    paste(c(mean_sql, cov_terms), collapse = ", "), " ",
-    from_statement, " GROUP BY ", group_expr
+  cell_sql = sql_limit(
+    paste0(
+      "SELECT ", group_expr, ", ", n_select, ", ", w_select, ", ",
+      paste(c(mean_sql, cov_terms), collapse = ", "), " ",
+      from_statement, " GROUP BY ", group_expr
+    ),
+    cell_cap + 1L,
+    backend
   )
   cells = tryCatch(dbGetQuery(conn, cell_sql), error = function(e) NULL)
-  if (is.null(cells) || !nrow(cells)) {
+  if (is.null(cells) || !nrow(cells) || nrow(cells) > cell_cap) {
     return(NULL)
   }
+  n_cells = nrow(cells)
 
   w = as.numeric(cells[["__w"]])
   n_total = sum(as.numeric(cells[["__n"]]))

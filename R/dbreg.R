@@ -780,18 +780,17 @@ dbreg_alternating_projections = function(
     "_",
     sprintf("%06d", sample.int(1e6, 1))
   )
-  base_table = temp_table_name(paste0("dbreg_ap_base_", seed), backend)
   cur_table = temp_table_name(paste0("dbreg_ap_cur_", seed), backend)
   alt_table = temp_table_name(paste0("dbreg_ap_alt_", seed), backend)
   mean_table = temp_table_name(paste0("dbreg_ap_m_", seed), backend)
+  created_tables = c(cur_table, alt_table, mean_table)
 
   success = FALSE
   on.exit({
     if (!success) {
-      drop_table_if_exists(conn, cur_table, backend)
-      drop_table_if_exists(conn, alt_table, backend)
-      drop_table_if_exists(conn, mean_table, backend)
-      drop_table_if_exists(conn, base_table, backend)
+      for (tbl in rev(unique(created_tables))) {
+        drop_table_if_exists(conn, tbl, backend)
+      }
     }
   }, add = TRUE)
 
@@ -802,7 +801,6 @@ dbreg_alternating_projections = function(
     sprintf("%s AS __w", weights_expr)
   )
   base_sql = paste0("SELECT ", paste(base_select, collapse = ", "), " ", from_statement)
-  create_temp_table_as(conn, base_table, base_sql, backend)
 
   vars_all = c(yvar, xvar_names)
   tilde_names = paste0(vars_all, "_tilde")
@@ -814,8 +812,9 @@ dbreg_alternating_projections = function(
   init_sql = paste0(
     "SELECT ",
     paste(c(id_cols, "__w", tilde_cols), collapse = ", "),
-    " FROM ",
-    base_table
+    " FROM (",
+    base_sql,
+    ") dbreg_ap_init"
   )
   create_temp_table_as(conn, cur_table, init_sql, backend)
 
@@ -827,11 +826,18 @@ dbreg_alternating_projections = function(
     iter = iter + cycles
     if (use_windows) {
       window_sql = sql_ap_window_sweeps(cur_table, c(id_cols, "__w"), tilde_names, fe, cycles)
-      create_temp_table_as(conn, alt_table, window_sql, backend)
-      drop_table_if_exists(conn, cur_table, backend)
-      tmp = cur_table
-      cur_table = alt_table
-      alt_table = tmp
+      if (identical(backend, "spark")) {
+        next_table = temp_table_name(paste0("dbreg_ap_s", iter, "_", seed), backend)
+        created_tables = c(created_tables, next_table)
+        create_temp_table_as(conn, next_table, window_sql, backend)
+        cur_table = next_table
+      } else {
+        create_temp_table_as(conn, alt_table, window_sql, backend)
+        drop_table_if_exists(conn, cur_table, backend)
+        tmp = cur_table
+        cur_table = alt_table
+        alt_table = tmp
+      }
     } else {
       for (fe_k in fe) {
         mean_cols = vapply(vars_all, function(v) {
@@ -896,7 +902,7 @@ dbreg_alternating_projections = function(
 
     if (is.finite(max_abs) && max_abs < tol) {
       success = TRUE
-      return(list(table = cur_table, base_table = base_table))
+      return(list(table = cur_table, base_table = setdiff(unique(created_tables), cur_table)))
     }
   }
 

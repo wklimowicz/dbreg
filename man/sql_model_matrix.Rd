@@ -11,7 +11,8 @@ sql_model_matrix(
   expand = c("all", "interactions"),
   sep = "_x_",
   fe_vars = character(),
-  intercept = TRUE
+  intercept = TRUE,
+  schema_cache = NULL
 )
 }
 \arguments{
@@ -36,6 +37,9 @@ in interactions.}
 \item{intercept}{Logical. Whether the model has an intercept. As in
 [stats::model.matrix()], without an intercept the first factor main effect
 keeps all of its levels (no reference level is dropped).}
+
+\item{schema_cache}{Optional 0-row data.frame schema cache to avoid an extra
+metadata query.}
 }
 \value{
 List with:

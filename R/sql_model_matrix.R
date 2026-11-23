@@ -37,6 +37,8 @@
 #'   - `factor_levels`: list of factor levels by variable (for reference)
 #'   - `i_columns`: data frame mapping each `i()` column `alias` to its factor
 #'     `var`, `level` and interacted variable `by` (`NA` if none)
+#' @param schema_cache Optional 0-row data.frame schema cache to avoid an extra
+#'   metadata query.
 #' @importFrom stats terms
 #' @export
 #' @examples

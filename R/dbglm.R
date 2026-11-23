@@ -73,6 +73,10 @@ resolve_dbglm_family = function(family) {
     2L
   } else if (fam_name == "gaussian" && link_name == "identity") {
     3L
+  } else if (fam_name %in% c("binomial", "quasibinomial") && link_name == "probit") {
+    4L
+  } else if (fam_name %in% c("binomial", "quasibinomial") && link_name == "cloglog") {
+    5L
   } else {
     stop(
       sprintf("Unsupported family/link combination in dbglm(): %s(%s).", family[["family"]], family[["link"]]),
@@ -610,6 +614,12 @@ execute_dbglm_sql_moments = function(inputs, xvars_sql, xvar_names) {
     } else if (family_code == 2L) {
       p0 = min(max(y_mean, 1e-4), 1 - 1e-4)
       log(p0 / (1 - p0))
+    } else if (family_code == 4L) {
+      p0 = min(max(y_mean, 1e-4), 1 - 1e-4)
+      stats::qnorm(p0)
+    } else if (family_code == 5L) {
+      p0 = min(max(y_mean, 1e-4), 1 - 1e-4)
+      log(-log(1 - p0))
     } else {
       y_mean
     }
@@ -623,23 +633,54 @@ execute_dbglm_sql_moments = function(inputs, xvars_sql, xvar_names) {
   last_sql = ""
 
   for (it in seq_len(max_iter)) {
-    lin_terms = sprintf("(%.17g * %s)", beta, all_x_sql)
+    lin_terms = sprintf("(%.17e * %s)", beta, all_x_sql)
     eta_sql = paste0("(__off + ", paste(lin_terms, collapse = " + "), ")")
     if (family_code == 1L) {
-      mu_sql = paste0("EXP(LEAST(GREATEST(", eta_sql, ", -35.0), 35.0))")
+      eta_clamped = paste0("LEAST(GREATEST(", eta_sql, ", -35.0), 35.0)")
+      mu_sql = "EXP(__eta)"
       w_irls_sql = "(__w * __mu)"
       s_sql = "(__w * (__y - __mu))"
       dev_sql = "SUM(2.0 * __w * (CASE WHEN __y > 0 THEN __y * LN(__y / __mu) ELSE 0.0 END - (__y - __mu))) AS dev"
     } else if (family_code == 2L) {
-      mu_sql = paste0("(1.0 / (1.0 + EXP(-LEAST(GREATEST(", eta_sql, ", -30.0), 30.0))))")
+      eta_clamped = paste0("LEAST(GREATEST(", eta_sql, ", -30.0), 30.0)")
+      mu_sql = "(1.0 / (1.0 + EXP(-__eta)))"
       w_irls_sql = "(__w * __mu * (1.0 - __mu))"
       s_sql = "(__w * (__y - __mu))"
       dev_sql = paste0(
         "SUM(2.0 * __w * (CASE WHEN __y > 0 THEN __y * LN(__y / GREATEST(__mu, 1e-15)) ELSE 0.0 END + ",
         "CASE WHEN __y < 1 THEN (1.0 - __y) * LN((1.0 - __y) / GREATEST(1.0 - __mu, 1e-15)) ELSE 0.0 END)) AS dev"
       )
+    } else if (family_code == 4L) {
+      # Pure ANSI SQL Abramowitz & Stegun 7.1.26 approximation to Phi(eta) (max error < 7.5e-8)
+      eta_clamped = paste0("LEAST(GREATEST(", eta_sql, ", -8.0), 8.0)")
+      z_abs = "(ABS(__eta) * 0.70710678118654752440)"
+      t_as = paste0("(1.0 / (1.0 + 0.3275911 * ", z_abs, "))")
+      erfc_approx = paste0(
+        "(", t_as, " * (0.254829592 + ", t_as, " * (-0.284496736 + ", t_as,
+        " * (1.421413741 + ", t_as, " * (-1.453152027 + ", t_as, " * 1.061405429)))) * EXP(-", z_abs, " * ", z_abs, "))"
+      )
+      phi_cdf = paste0("(CASE WHEN __eta >= 0.0 THEN 1.0 - 0.5 * ", erfc_approx, " ELSE 0.5 * ", erfc_approx, " END)")
+      mu_sql = paste0("LEAST(GREATEST(", phi_cdf, ", 1e-15), 1.0 - 1e-15)")
+      dmu_sql = "GREATEST(0.39894228040143267794 * EXP(-0.5 * __eta * __eta), 1e-15)"
+      w_irls_sql = paste0("GREATEST(__w * (", dmu_sql, ") * (", dmu_sql, ") / GREATEST(__mu * (1.0 - __mu), 1e-15), 1e-30)")
+      s_sql = paste0("(__w * (", dmu_sql, ") * (__y - __mu) / GREATEST(__mu * (1.0 - __mu), 1e-15))")
+      dev_sql = paste0(
+        "SUM(2.0 * __w * (CASE WHEN __y > 0 THEN __y * LN(__y / GREATEST(__mu, 1e-15)) ELSE 0.0 END + ",
+        "CASE WHEN __y < 1 THEN (1.0 - __y) * LN((1.0 - __y) / GREATEST(1.0 - __mu, 1e-15)) ELSE 0.0 END)) AS dev"
+      )
+    } else if (family_code == 5L) {
+      eta_clamped = paste0("LEAST(GREATEST(", eta_sql, ", -30.0), 3.5)")
+      mu_sql = "LEAST(GREATEST(1.0 - EXP(-EXP(__eta)), 1e-15), 1.0 - 1e-15)"
+      dmu_sql = "GREATEST((1.0 - __mu) * EXP(__eta), 1e-15)"
+      w_irls_sql = paste0("GREATEST(__w * (", dmu_sql, ") * (", dmu_sql, ") / GREATEST(__mu * (1.0 - __mu), 1e-15), 1e-30)")
+      s_sql = paste0("(__w * (", dmu_sql, ") * (__y - __mu) / GREATEST(__mu * (1.0 - __mu), 1e-15))")
+      dev_sql = paste0(
+        "SUM(2.0 * __w * (CASE WHEN __y > 0 THEN __y * LN(__y / GREATEST(__mu, 1e-15)) ELSE 0.0 END + ",
+        "CASE WHEN __y < 1 THEN (1.0 - __y) * LN((1.0 - __y) / GREATEST(1.0 - __mu, 1e-15)) ELSE 0.0 END)) AS dev"
+      )
     } else {
-      mu_sql = eta_sql
+      eta_clamped = eta_sql
+      mu_sql = "__eta"
       w_irls_sql = "__w"
       s_sql = "(__w * (__y - __mu))"
       dev_sql = "SUM(__w * (__y - __mu) * (__y - __mu)) AS dev"
@@ -653,8 +694,9 @@ execute_dbglm_sql_moments = function(inputs, xvars_sql, xvar_names) {
       }
     }
     step_sql = paste0(
-      base_cte, ",\nwork0 AS (\n  SELECT ", paste(x_cols, collapse = ", "),
-      ", __y, __w, ", mu_sql, " AS __mu FROM base\n),\n",
+      base_cte, ",\nwork_eta AS (\n  SELECT ", paste(x_cols, collapse = ", "),
+      ", __y, __w, ", eta_clamped, " AS __eta FROM base\n),\n",
+      "work0 AS (\n  SELECT *, ", mu_sql, " AS __mu FROM work_eta\n),\n",
       "work AS (\n  SELECT *, ", w_irls_sql, " AS __wi, ", s_sql, " AS __s FROM work0\n)\n",
       "SELECT ", dev_sql, ", ", paste(c(grad_terms, info_terms), collapse = ", "), " FROM work"
     )
@@ -721,6 +763,13 @@ execute_dbglm_sql_moments = function(inputs, xvars_sql, xvar_names) {
     family = fam_info[["family_obj"]],
     deviance = dev_old,
     null.deviance = NA_real_,
+    loglik = if (family_code %in% c(2L, 4L, 5L)) {
+      -0.5 * dev_old
+    } else if (family_code == 3L) {
+      -0.5 * sum_w * (log(2 * pi) + 1 + log(max(dev_old / max(sum_w, 1), 1e-300)))
+    } else {
+      -0.5 * dev_old
+    },
     iterations = it,
     converged = converged,
     query_string = last_sql,
@@ -795,6 +844,7 @@ finalize_cpp_glm_output = function(res, inputs, all_x_names, n_total, n_rows_sql
     family = inputs[["fam_info"]][["family_obj"]],
     deviance = deviance,
     null.deviance = as.numeric(res[["null_deviance"]]),
+    loglik = as.numeric(res[["loglik"]]),
     iterations = as.integer(res[["iterations"]]),
     converged = isTRUE(res[["converged"]]),
     query_string = sql,
@@ -803,5 +853,211 @@ finalize_cpp_glm_output = function(res, inputs, all_x_names, n_total, n_rows_sql
     strategy = chosen_strategy,
     df_residual = df_res,
     n_fe_levels = n_fe_levels
+  )
+}
+
+#' Print method for dbglm objects
+#'
+#' @param x A `dbglm` object.
+#' @param fe Should fixed effects be displayed? Default is `FALSE`.
+#' @param ... Additional arguments (currently unused).
+#' @export
+print.dbglm = function(x, fe = FALSE, ...) {
+  ct = x[["coeftable"]]
+  fam = x[["family"]]
+  fam_name = if (!is.null(fam)) fam[["family"]] else "glm"
+  link_name = if (!is.null(fam)) fam[["link"]] else "canonical"
+  is_gaussian = identical(tolower(fam_name), "gaussian")
+  stat_col = if (is_gaussian) "t value" else "z value"
+  p_col = if (is_gaussian) "Pr(>|t|)" else "Pr(>|z|)"
+  colnames(ct) = c("Estimate", "Std. Error", stat_col, p_col)
+
+  se_type = attr(x[["vcov"]], "type")
+  n_clusters = attr(x[["vcov"]], "n_clusters")
+  se_type = format_vcov_label(se_type, n_clusters)
+
+  strat_label = switch(
+    as.character(x[["strategy"]]),
+    "compress" = "Compressed",
+    "demean" = "Demeaned",
+    "moments" = "Moments-based",
+    "Database"
+  )
+  cat(sprintf(
+    "%s GLM estimation, family = %s (%s), Dep. Var.: %s\n",
+    strat_label, fam_name, link_name, x[["yvar"]]
+  ))
+  if (identical(x[["strategy"]], "compress")) {
+    cat(
+      "Observations.:",
+      prettyNum(x[["nobs_orig"]], big.mark = ","),
+      "(original) |",
+      prettyNum(x[["nobs"]], big.mark = ","),
+      "(compressed)\n"
+    )
+  } else {
+    cat("Observations.:", prettyNum(x[["nobs_orig"]], big.mark = ","), "\n")
+  }
+  if (length(x[["fe"]]) > 0L) {
+    fe_lbls = if (!is.null(x[["n_fe_levels"]])) {
+      paste0(x[["fe"]], " (", prettyNum(x[["n_fe_levels"]], big.mark = ","), ")")
+    } else {
+      x[["fe"]]
+    }
+    cat("Fixed-effects:", paste(fe_lbls, collapse = ", "), "\n")
+  }
+  cat("Standard Errors:", se_type, "\n")
+
+  print_coeftable(ct, gof_vals = NULL, has_fes = !is.null(x[["fe"]]))
+
+  dev = x[["deviance"]]
+  null_dev = x[["null.deviance"]]
+  iters = x[["iterations"]]
+  if (is.finite(dev)) {
+    if (is.finite(null_dev)) {
+      cat(sprintf(
+        "Deviance: %s   Null deviance: %s   Iterations: %d\n",
+        format(round(dev, 4), big.mark = ","),
+        format(round(null_dev, 4), big.mark = ","),
+        iters
+      ))
+    } else {
+      cat(sprintf(
+        "Deviance: %s   Iterations: %d\n",
+        format(round(dev, 4), big.mark = ","),
+        iters
+      ))
+    }
+  }
+
+  collin_vars = x[["collin.var"]]
+  if (length(collin_vars) > 0L) {
+    n_collin = length(collin_vars)
+    vars_str = paste(collin_vars, collapse = ", ")
+    if (n_collin == 1L) {
+      cat(sprintf("1 variable was removed because of collinearity (%s)\n", vars_str))
+    } else {
+      cat(sprintf("%d variables were removed because of collinearity (%s)\n", n_collin, vars_str))
+    }
+  }
+  invisible(ct)
+}
+
+#' Summary method for dbglm objects
+#'
+#' @param object A `dbglm` object.
+#' @param ... Additional arguments (currently unused).
+#' @return The `dbglm` object (for consistent printing of the regression table).
+#' @export
+summary.dbglm = function(object, ...) {
+  object
+}
+
+#' Log-likelihood method for dbglm objects
+#'
+#' @param object A `dbglm` object.
+#' @param ... Additional arguments (currently unused).
+#' @return An object of class `"logLik"` with attributes `df` and `nobs`.
+#' @importFrom stats logLik
+#' @export
+logLik.dbglm = function(object, ...) {
+  ll = object[["loglik"]]
+  if (is.null(ll) || !is.finite(ll)) {
+    ll = -0.5 * as.numeric(object[["deviance"]])
+  }
+  p_kept = nrow(object[["coeftable"]])
+  n_fe_levels = object[["n_fe_levels"]]
+  df_fe = if (length(n_fe_levels) > 0L) (sum(n_fe_levels) - (length(n_fe_levels) - 1L)) else 0
+  fam_name = if (!is.null(object[["family"]])) tolower(object[["family"]][["family"]]) else ""
+  extra_df = if (identical(fam_name, "gaussian")) 1L else 0L
+  val = as.numeric(ll)
+  attr(val, "df") = as.numeric(p_kept + df_fe + extra_df)
+  attr(val, "nobs") = as.numeric(object[["nobs_orig"]])
+  class(val) = "logLik"
+  val
+}
+
+#' Predict method for dbglm objects
+#'
+#' @param object A `dbglm` object.
+#' @param newdata Data frame for predictions (required).
+#' @param type Scale of predictions: `"link"` (linear predictor) or
+#'   `"response"` (fitted mean via `family$linkinv`). Default is `"link"`,
+#'   matching [stats::predict.glm()].
+#' @param ... Additional arguments (currently unused).
+#' @return A numeric vector of predictions.
+#' @importFrom stats model.matrix reformulate terms formula coef
+#' @export
+predict.dbglm = function(object, newdata = NULL, type = c("link", "response"), ...) {
+  type = match.arg(type)
+  if (is.null(newdata)) {
+    stop("newdata is required for dbglm predictions.", call. = FALSE)
+  }
+  betas = coef(object)
+  fml = object[["fml"]]
+  intercept = "(Intercept)" %in% names(betas)
+  terms_rhs = attr(terms(formula(fml, lhs = 0, rhs = 1)), "term.labels")
+
+  i_cols = object[["i_columns"]]
+  if (NROW(i_cols)) {
+    terms_rhs = terms_rhs[vapply(terms_rhs, function(t) is.null(parse_i_term(t)), logical(1))]
+    for (k in seq_len(nrow(i_cols))) {
+      col = as.numeric(as.character(newdata[[i_cols[["var"]][k]]]) == i_cols[["level"]][k])
+      if (!is.na(i_cols[["by"]][k])) col = col * newdata[[i_cols[["by"]][k]]]
+      newdata[[i_cols[["name"]][k]]] = col
+    }
+    terms_rhs = c(terms_rhs, paste0("`", i_cols[["name"]], "`"))
+  }
+  if (!length(terms_rhs)) terms_rhs = "1"
+  fml_mm = reformulate(terms_rhs, intercept = intercept)
+  mm = model.matrix(fml_mm, data = newdata)
+  if (NROW(i_cols)) {
+    is_i = colnames(mm) %in% paste0("`", i_cols[["name"]], "`")
+    colnames(mm)[is_i] = gsub("`", "", colnames(mm)[is_i], fixed = TRUE)
+  }
+  missing_cols = setdiff(names(betas), colnames(mm))
+  if (length(missing_cols)) {
+    stop(
+      "predict.dbglm() could not rebuild the design for coefficient(s): ",
+      paste(missing_cols, collapse = ", "),
+      call. = FALSE
+    )
+  }
+  mm = mm[, names(betas), drop = FALSE]
+  eta = as.vector(mm %*% betas)
+  off_var = object[["offset"]]
+  if (!is.null(off_var) && off_var %in% names(newdata)) {
+    eta = eta + as.numeric(newdata[[off_var]])
+  }
+  if (length(object[["fe"]]) > 0L) {
+    message("Fixed effects were absorbed during estimation; returning covariate index without FE intercepts.")
+  }
+  if (identical(type, "response")) {
+    return(object[["family"]][["linkinv"]](eta))
+  }
+  eta
+}
+
+#' Glance tidier for dbglm objects
+#'
+#' @param x A `dbglm` object.
+#' @param ... Additional arguments (currently unused).
+#' @return A one-row `data.frame` of model-level GLM summaries.
+#' @importFrom generics glance
+#' @importFrom stats AIC BIC logLik
+#' @export
+glance.dbglm = function(x, ...) {
+  ll = logLik(x)
+  data.frame(
+    null.deviance = as.numeric(x[["null.deviance"]]),
+    deviance = as.numeric(x[["deviance"]]),
+    logLik = as.numeric(ll),
+    AIC = stats::AIC(ll),
+    BIC = stats::BIC(ll),
+    nobs = as.numeric(x[["nobs_orig"]]),
+    df.residual = as.numeric(x[["df_residual"]]),
+    converged = isTRUE(x[["converged"]]),
+    iterations = as.integer(x[["iterations"]]),
+    row.names = NULL
   )
 }

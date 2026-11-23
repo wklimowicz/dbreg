@@ -65,8 +65,8 @@ compute_vcov = function(
 #' @keywords internal
 sql_linear_predictor = function(x_sql, beta, intercept = NULL) {
   terms = c(
-    if (!is.null(intercept)) sprintf("%.17g", intercept),
-    if (length(x_sql)) sprintf("%.17g * %s", beta, x_sql)
+    if (!is.null(intercept)) sprintf("%.17e", intercept),
+    if (length(x_sql)) sprintf("%.17e * %s", beta, x_sql)
   )
   if (!length(terms)) {
     return("0")

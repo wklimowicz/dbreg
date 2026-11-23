@@ -4,7 +4,11 @@
 \alias{nested_fe_df}
 \title{Degrees of freedom of FE variables nested within cluster variable}
 \usage{
-nested_fe_df(inputs, from_statement = inputs[["from_statement"]])
+nested_fe_df(
+  inputs,
+  from_statement = inputs[["from_statement"]],
+  n_fe_levels = NULL
+)
 }
 \description{
 For ssc = "nested", we exclude an FE's parameters from K if the FE is nested

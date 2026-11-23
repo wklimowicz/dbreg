@@ -1,4 +1,5 @@
 #' @keywords internal
+#' @useDynLib dbreg, .registration = TRUE
 #' @importFrom utils globalVariables
 "_PACKAGE"
 
@@ -33,6 +34,7 @@ globalVariables(c(
   "instr_names",
   "instr_vars",
   "intercept",
+  "offset",
   "path",
   "sql_only",
   "ssc",

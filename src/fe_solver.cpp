@@ -1,7 +1,3 @@
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC optimize("O3")
-#endif
-
 #include <R.h>
 #include <Rinternals.h>
 #include <R_ext/Rdynload.h>
@@ -1090,8 +1086,9 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
   }
 
   // Optional separation / perfect-fit trimming for Poisson/Binomial with FEs
+  const bool is_binomial = (family_code == 2 || family_code == 4 || family_code == 5);
   std::vector<uint8_t> keep_row(n, 1);
-  if (fixef_rm_perfect && K > 0 && (family_code == 1 || family_code == 2)) {
+  if (fixef_rm_perfect && K > 0 && (family_code == 1 || is_binomial)) {
     bool changed = true;
     while (changed) {
       changed = false;
@@ -1109,7 +1106,7 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
           if (!keep_row[i]) continue;
           int32_t g = ck[i];
           bool drop = (g_w[g] <= 0.0) || (g_wy[g] <= 0.0) ||
-                      (family_code == 2 && g_wy[g] >= g_w[g]);
+                      (is_binomial && g_wy[g] >= g_w[g]);
           if (drop) {
             keep_row[i] = 0;
             changed = true;
@@ -1203,7 +1200,7 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
   std::vector<double> eta(na, 0.0);
   std::vector<double> mu(na, 0.0);
 
-  if (K > 0 && (family_code == 1 || family_code == 2)) {
+  if (K > 0 && (family_code == 1 || is_binomial)) {
     // Warm-start eta from the first fixed effect's conditional mean (strictly in span(F_1))
     int32_t G0 = sizes[0];
     std::vector<double> g_wy(static_cast<size_t>(G0), 0.0);
@@ -1223,7 +1220,13 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
       } else {
         double p_g = (g_w[g] > 0.0) ? (g_wy[g] / g_w[g]) : y_mean;
         p_g = std::min(std::max(p_g, 1e-4), 1.0 - 1e-4);
-        g_alpha[g] = std::log(p_g / (1.0 - p_g));
+        if (family_code == 2) {
+          g_alpha[g] = std::log(p_g / (1.0 - p_g));
+        } else if (family_code == 4) {
+          g_alpha[g] = 0.62665706865775 * std::log(p_g / (1.0 - p_g));
+        } else {
+          g_alpha[g] = std::log(-std::log(1.0 - p_g));
+        }
       }
     }
     for (size_t i = 0; i < na; ++i) {
@@ -1261,6 +1264,33 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
         z_resid[i] = (yi - pi) / v;
         double d1 = (yi > 0.0) ? (yi * std::log(yi / std::max(pi, 1e-15))) : 0.0;
         double d2 = (yi < 1.0) ? ((1.0 - yi) * std::log((1.0 - yi) / std::max(1.0 - pi, 1e-15))) : 0.0;
+        dev += 2.0 * wi * (d1 + d2);
+      } else if (family_code == 4) {
+        ei = std::min(std::max(ei, -8.0), 8.0);
+        double pi = 0.5 * std::erfc(-ei * 0.70710678118654752440);
+        pi = std::min(std::max(pi, 1e-15), 1.0 - 1e-15);
+        double phi = 0.39894228040143267794 * std::exp(-0.5 * ei * ei);
+        phi = std::max(phi, 1e-15);
+        mu[i] = pi;
+        double v = std::max(pi * (1.0 - pi), 1e-15);
+        W_irls[i] = std::max(wi * (phi * phi) / v, 1e-30);
+        z_resid[i] = (yi - pi) / phi;
+        double d1 = (yi > 0.0) ? (yi * std::log(yi / pi)) : 0.0;
+        double d2 = (yi < 1.0) ? ((1.0 - yi) * std::log((1.0 - yi) / (1.0 - pi))) : 0.0;
+        dev += 2.0 * wi * (d1 + d2);
+      } else if (family_code == 5) {
+        ei = std::min(std::max(ei, -30.0), 3.5);
+        double exp_e = std::exp(ei);
+        double one_minus_p = std::exp(-exp_e);
+        double pi = 1.0 - one_minus_p;
+        pi = std::min(std::max(pi, 1e-15), 1.0 - 1e-15);
+        double dmu = std::max(one_minus_p * exp_e, 1e-15);
+        mu[i] = pi;
+        double v = std::max(pi * (1.0 - pi), 1e-15);
+        W_irls[i] = std::max(wi * (dmu * dmu) / v, 1e-30);
+        z_resid[i] = (yi - pi) / dmu;
+        double d1 = (yi > 0.0) ? (yi * std::log(yi / pi)) : 0.0;
+        double d2 = (yi < 1.0) ? ((1.0 - yi) * std::log((1.0 - yi) / (1.0 - pi))) : 0.0;
         dev += 2.0 * wi * (d1 + d2);
       } else {
         mu[i] = ei;
@@ -1365,7 +1395,7 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
     }
     dev_old = dev_new;
 
-    if (rel_change < tol && max_db < tol * 100.0) {
+    if (rel_change < tol && max_db < tol * 10.0) {
       // Re-evaluate X_tilde and Fisher information A = X_tilde^T W_irls X_tilde at the final converged W_irls
       std::memcpy(Y_work.data(), z_resid.data(), na * sizeof(double));
       std::memcpy(Y_work.data() + na, X.data(), na * P * sizeof(double));
@@ -1461,28 +1491,41 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
   SEXP levels_sexp = PROTECT(Rf_allocVector(REALSXP, static_cast<R_xlen_t>(K)));
   for (size_t k = 0; k < K; ++k) REAL(levels_sexp)[k] = static_cast<double>(sizes[k]);
 
-  // Compute null deviance and total weighted count (nobs_orig)
+  // Compute null deviance and log-likelihood
   double null_dev = 0.0;
+  double loglik = 0.0;
+  double sum_w_ll = 0.0;
   for (size_t i = 0; i < na; ++i) {
     double wi = w[i];
     double yi = y[i];
+    sum_w_ll += wi;
     if (family_code == 1) {
-      double mui = std::max(y_mean, 1e-30);
-      double term = (yi > 0.0) ? (yi * std::log(yi / mui)) : 0.0;
-      null_dev += 2.0 * wi * (term - (yi - mui));
-    } else if (family_code == 2) {
-      double pi = std::min(std::max(y_mean, 1e-15), 1.0 - 1e-15);
-      double d1 = (yi > 0.0) ? (yi * std::log(yi / pi)) : 0.0;
-      double d2 = (yi < 1.0) ? ((1.0 - yi) * std::log((1.0 - yi) / (1.0 - pi))) : 0.0;
+      double mui0 = std::max(y_mean, 1e-30);
+      double term = (yi > 0.0) ? (yi * std::log(yi / mui0)) : 0.0;
+      null_dev += 2.0 * wi * (term - (yi - mui0));
+      double eta_i = std::min(std::max(eta[i], -35.0), 35.0);
+      double mu_i = std::exp(eta_i);
+      loglik += wi * (yi * eta_i - mu_i - std::lgamma(yi + 1.0));
+    } else if (is_binomial) {
+      double pi0 = std::min(std::max(y_mean, 1e-15), 1.0 - 1e-15);
+      double d1 = (yi > 0.0) ? (yi * std::log(yi / pi0)) : 0.0;
+      double d2 = (yi < 1.0) ? ((1.0 - yi) * std::log((1.0 - yi) / (1.0 - pi0))) : 0.0;
       null_dev += 2.0 * wi * (d1 + d2);
+      double pi = std::min(std::max(mu[i], 1e-15), 1.0 - 1e-15);
+      loglik += wi * (yi * std::log(pi) + (1.0 - yi) * std::log(1.0 - pi));
     } else {
       double r = yi - y_mean;
       null_dev += wi * r * r;
     }
   }
+  if (family_code == 3) {
+    double n_eff = std::max(sum_w_ll, 1.0);
+    double sigma2 = std::max(dev_old / n_eff, 1e-300);
+    loglik = -0.5 * n_eff * (std::log(2.0 * 3.14159265358979323846) + 1.0 + std::log(sigma2));
+  }
 
-  SEXP out = PROTECT(Rf_allocVector(VECSXP, 12));
-  SEXP names = PROTECT(Rf_allocVector(STRSXP, 12));
+  SEXP out = PROTECT(Rf_allocVector(VECSXP, 13));
+  SEXP names = PROTECT(Rf_allocVector(STRSXP, 13));
   SET_STRING_ELT(names, 0, Rf_mkChar("coef"));
   SET_STRING_ELT(names, 1, Rf_mkChar("kept_idx"));
   SET_STRING_ELT(names, 2, Rf_mkChar("bread"));
@@ -1495,6 +1538,7 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
   SET_STRING_ELT(names, 9, Rf_mkChar("n_clusters"));
   SET_STRING_ELT(names, 10, Rf_mkChar("nested_df"));
   SET_STRING_ELT(names, 11, Rf_mkChar("keep_row"));
+  SET_STRING_ELT(names, 12, Rf_mkChar("loglik"));
   Rf_setAttrib(out, R_NamesSymbol, names);
   SET_VECTOR_ELT(out, 0, beta_sexp);
   SET_VECTOR_ELT(out, 1, kept_sexp);
@@ -1510,6 +1554,7 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
   SEXP keep_sexp = PROTECT(Rf_allocVector(LGLSXP, static_cast<R_xlen_t>(n)));
   for (size_t i = 0; i < n; ++i) LOGICAL(keep_sexp)[i] = (keep_row[i] && w_prior[i] > 0.0) ? TRUE : FALSE;
   SET_VECTOR_ELT(out, 11, keep_sexp);
+  SET_VECTOR_ELT(out, 12, Rf_ScalarReal(loglik));
 
   UNPROTECT((vcov_code == 1 || vcov_code == 2) ? 8 : 7);
   return out;

@@ -448,6 +448,13 @@ execute_1fe_moments_fast = function(inputs, xvars_sql, xvar_names) {
     if (any(!is.finite(cross))) {
       return(NULL)
     }
+    max_diag = max(diag(cross), 1e-30)
+    for (i in 2:m) {
+      if (cross[i, i] <= 1e-11 * max_diag) {
+        cross[i, ] = 0.0
+        cross[, i] = 0.0
+      }
+    }
     sum_wy_raw = as.numeric(df[["sum_wy_raw"]])
     sum_wym_sq = as.numeric(df[["sum_wym_sq"]])
     tss_total = cross[1L, 1L] + max(0, sum_wym_sq - (sum_wy_raw^2) / sum_w)
@@ -503,6 +510,13 @@ execute_1fe_moments_fast = function(inputs, xvars_sql, xvar_names) {
     }
     if (any(!is.finite(cross))) {
       return(NULL)
+    }
+    for (i in 2:m) {
+      r_ii = as.numeric(df_raw[[sprintf("r_%d_%d", i, i)]])
+      if (cross[i, i] <= 1e-11 * max(r_ii, 1e-30)) {
+        cross[i, ] = 0.0
+        cross[, i] = 0.0
+      }
     }
     sum_wy_raw = as.numeric(df_raw[["sum_wy_raw"]])
     tss_total = as.numeric(df_raw[["r_1_1"]]) - (sum_wy_raw^2) / sum_w

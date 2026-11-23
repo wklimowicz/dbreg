@@ -14,6 +14,8 @@ S3method(tidy,dbreg)
 S3method(tinyplot,dbbinsreg)
 S3method(vcov,dbreg)
 export(dbbinsreg)
+export(dbglm)
+export(dbglm_control)
 export(dbivreg)
 export(dbreg)
 export(glance)
@@ -60,7 +62,12 @@ importFrom(stats,
   model.matrix,
   nobs,
   pt,
+  pnorm,
   qt,
+  qnorm,
+  poisson,
+  binomial,
+  gaussian,
   quantile,
   reformulate,
   setNames,

@@ -646,68 +646,67 @@ static bool demean_matrix_inplace(
   return conv;
 }
 
-// Solve dense symmetric positive-definite / semi-definite P x P system via pivoted Cholesky / Gaussian elimination
+// Solve dense symmetric positive-definite / semi-definite P x P system via pivoted Cholesky
 static bool solve_small_sym(int P, const std::vector<double>& A_in, const std::vector<double>& b_in,
                             std::vector<double>& x_out, std::vector<double>& Ainv_out,
                             std::vector<int>& kept_out, double tol = 1e-10) {
   kept_out.clear();
-  std::vector<double> L(static_cast<size_t>(P * P), 0.0);
   std::vector<double> d_orig(static_cast<size_t>(P), 0.0);
   for (int i = 0; i < P; ++i) d_orig[i] = A_in[i + i * P];
 
-  std::vector<int> piv(static_cast<size_t>(P));
-  for (int i = 0; i < P; ++i) piv[i] = i;
-
+  // First pass: identify linearly independent columns in natural formula order (greedy Cholesky)
   std::vector<double> A = A_in;
-  int rank = 0;
   for (int k = 0; k < P; ++k) {
-    int best = k;
-    double best_val = -1.0;
-    for (int i = k; i < P; ++i) {
-      int orig_i = piv[i];
-      double scale = (d_orig[orig_i] > 0.0) ? (A[orig_i + orig_i * P] / d_orig[orig_i]) : 0.0;
-      if (scale > best_val) {
-        best_val = scale;
-        best = i;
-      }
+    double diag_k = A[k + k * P];
+    double scale = (d_orig[k] > 0.0) ? (diag_k / d_orig[k]) : 0.0;
+    if (scale <= tol || diag_k <= 0.0) {
+      continue;
     }
-    if (best_val <= tol || A[piv[best] + piv[best] * P] <= 0.0) {
-      break;
-    }
-    std::swap(piv[k], piv[best]);
-    int pk = piv[k];
-    double lkk = std::sqrt(A[pk + pk * P]);
-    L[k + k * P] = lkk;
+    kept_out.push_back(k);
+    double lkk = std::sqrt(diag_k);
     for (int i = k + 1; i < P; ++i) {
-      int pi = piv[i];
-      double lik = A[pi + pk * P] / lkk;
-      L[i + k * P] = lik;
+      double lik = A[i + k * P] / lkk;
       for (int j = k + 1; j <= i; ++j) {
-        int pj = piv[j];
-        A[pi + pj * P] -= lik * L[j + k * P];
-        A[pj + pi * P] = A[pi + pj * P];
+        double ljk = A[j + k * P] / lkk;
+        A[i + j * P] -= lik * ljk;
+        A[j + i * P] = A[i + j * P];
       }
     }
-    rank++;
   }
 
+  int rank = static_cast<int>(kept_out.size());
   x_out.assign(static_cast<size_t>(P), 0.0);
   Ainv_out.assign(static_cast<size_t>(rank * rank), 0.0);
   if (rank == 0) return false;
 
-  kept_out.assign(piv.begin(), piv.begin() + rank);
-  // Solve L * y = b_piv, then L^T * z = y
+  // Factor the kept rank x rank submatrix in natural order: L * L^T = A_kept
+  std::vector<double> L(static_cast<size_t>(rank * rank), 0.0);
+  for (int i = 0; i < rank; ++i) {
+    int oi = kept_out[i];
+    for (int j = 0; j <= i; ++j) {
+      int oj = kept_out[j];
+      double s = A_in[oi + oj * P];
+      for (int p = 0; p < j; ++p) s -= L[i + p * rank] * L[j + p * rank];
+      if (i == j) {
+        L[i + i * rank] = std::sqrt(std::max(s, 1e-30));
+      } else {
+        L[i + j * rank] = s / L[j + j * rank];
+      }
+    }
+  }
+
+  // Solve L * y = b_kept, then L^T * z = y
   std::vector<double> y(static_cast<size_t>(rank), 0.0);
   for (int i = 0; i < rank; ++i) {
     double s = b_in[kept_out[i]];
-    for (int j = 0; j < i; ++j) s -= L[i + j * P] * y[j];
-    y[i] = s / L[i + i * P];
+    for (int j = 0; j < i; ++j) s -= L[i + j * rank] * y[j];
+    y[i] = s / L[i + i * rank];
   }
   std::vector<double> z(static_cast<size_t>(rank), 0.0);
   for (int i = rank - 1; i >= 0; --i) {
     double s = y[i];
-    for (int j = i + 1; j < rank; ++j) s -= L[j + i * P] * z[j];
-    z[i] = s / L[i + i * P];
+    for (int j = i + 1; j < rank; ++j) s -= L[j + i * rank] * z[j];
+    z[i] = s / L[i + i * rank];
     x_out[kept_out[i]] = z[i];
   }
 
@@ -716,13 +715,13 @@ static bool solve_small_sym(int P, const std::vector<double>& A_in, const std::v
     std::fill(y.begin(), y.end(), 0.0);
     for (int i = col; i < rank; ++i) {
       double s = (i == col) ? 1.0 : 0.0;
-      for (int j = col; j < i; ++j) s -= L[i + j * P] * y[j];
-      y[i] = s / L[i + i * P];
+      for (int j = col; j < i; ++j) s -= L[i + j * rank] * y[j];
+      y[i] = s / L[i + i * rank];
     }
     for (int i = rank - 1; i >= 0; --i) {
       double s = y[i];
-      for (int j = i + 1; j < rank; ++j) s -= L[j + i * P] * Ainv_out[j + col * rank];
-      Ainv_out[i + col * rank] = s / L[i + i * P];
+      for (int j = i + 1; j < rank; ++j) s -= L[j + i * rank] * Ainv_out[j + col * rank];
+      Ainv_out[i + col * rank] = s / L[i + i * rank];
     }
   }
   return true;
@@ -1204,20 +1203,27 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
   std::vector<double> eta(na, 0.0);
   std::vector<double> mu(na, 0.0);
 
-  if (K > 0 && family_code == 1) {
-    // Warm-start Poisson eta from the first fixed effect's exact conditional mean!
+  if (K > 0 && (family_code == 1 || family_code == 2)) {
+    // Warm-start eta from the first fixed effect's conditional mean (strictly in span(F_1))
     int32_t G0 = sizes[0];
     std::vector<double> g_wy(static_cast<size_t>(G0), 0.0);
+    std::vector<double> g_w(static_cast<size_t>(G0), 0.0);
     std::vector<double> g_w_off(static_cast<size_t>(G0), 0.0);
     const int32_t* c0 = codes[0].data();
     for (size_t i = 0; i < na; ++i) {
       g_wy[c0[i]] += w[i] * y[i];
-      g_w_off[c0[i]] += w[i] * std::exp(offset[i]);
+      g_w[c0[i]] += w[i];
+      if (family_code == 1) g_w_off[c0[i]] += w[i] * std::exp(offset[i]);
     }
-    std::vector<double> g_alpha(static_cast<size_t>(G0), std::log(std::max(y_mean, 1e-3)));
+    std::vector<double> g_alpha(static_cast<size_t>(G0), 0.0);
     for (int32_t g = 0; g < G0; ++g) {
-      if (g_wy[g] > 0.0 && g_w_off[g] > 0.0) {
-        g_alpha[g] = std::log(g_wy[g] / g_w_off[g]);
+      if (family_code == 1) {
+        double m_g = (g_wy[g] > 0.0 && g_w_off[g] > 0.0) ? (g_wy[g] / g_w_off[g]) : std::max(y_mean, 1e-3);
+        g_alpha[g] = std::log(std::max(m_g, 1e-10));
+      } else {
+        double p_g = (g_w[g] > 0.0) ? (g_wy[g] / g_w[g]) : y_mean;
+        p_g = std::min(std::max(p_g, 1e-4), 1.0 - 1e-4);
+        g_alpha[g] = std::log(p_g / (1.0 - p_g));
       }
     }
     for (size_t i = 0; i < na; ++i) {
@@ -1225,16 +1231,7 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
     }
   } else {
     for (size_t i = 0; i < na; ++i) {
-      if (family_code == 1) {
-        double m0 = (y[i] > 0.0) ? y[i] : std::max(y_mean, 0.1);
-        eta[i] = std::log(m0);
-      } else if (family_code == 2) {
-        double p0 = (w[i] * y[i] + 0.5) / (w[i] + 1.0);
-        p0 = std::min(std::max(p0, 1e-4), 1.0 - 1e-4);
-        eta[i] = std::log(p0 / (1.0 - p0));
-      } else {
-        eta[i] = y[i];
-      }
+      eta[i] = offset[i];
     }
   }
 
@@ -1296,19 +1293,15 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
 
   for (int it = 1; it <= max_iter; ++it) {
     outer_iters = it;
-    double inner_tol = (K > 0) ? std::max(tol * 0.05, std::min(1e-4, rel_change * rel_change)) : tol;
+    double inner_tol = (K > 0) ? std::max(tol * 1e-3, std::min(1e-5, rel_change * rel_change)) : tol;
 
-    // Column 0 of Y_work is working response minus current X*beta: r_work = (eta - offset) + z_resid - X*beta
-    // Equivalently, solving for step delta_beta: column 0 is z_resid, and columns 1..P are X!
     std::memcpy(Y_work.data(), z_resid.data(), na * sizeof(double));
+    std::memcpy(Y_work.data() + na, X.data(), na * P * sizeof(double));
     if (K > 0) {
-      std::memcpy(Y_work.data() + na, X.data(), na * P * sizeof(double));
       build_inv_weights(na, codes, sizes, W_irls.data(), h, inv_h);
       int inner_it = 0;
       demean_matrix_inplace(na, M_work, K, Y_work.data(), W_irls.data(), codes, sizes, h, inv_h,
                             inner_tol, 1000, threads, inner_it);
-    } else {
-      std::memcpy(Y_work.data() + na, X.data(), na * P * sizeof(double));
     }
 
     // Assemble P x P weighted normal equations: A = X_tilde^T W_irls X_tilde, b = X_tilde^T W_irls z_tilde
@@ -1338,10 +1331,6 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
     std::vector<double> delta_beta;
     solve_small_sym(static_cast<int>(P), A, b_rhs, delta_beta, XtWX_inv, kept_idx, 1e-10);
 
-    // Full linear predictor update: delta_eta_i = z_resid_i - (z_tilde_i - X_tilde_i * delta_beta)
-    // Notice that when K == 0, z_tilde_i == z_resid_i so delta_eta_i = X_i * delta_beta!
-    // When K > 0, z_resid_i - z_tilde_i is the exact FE projection of z_resid_i, and
-    // (X_i - X_tilde_i) * delta_beta is the exact FE projection of X * delta_beta!
     std::vector<double> eta_prev = eta;
     std::vector<double> delta_eta(na);
 #ifdef _OPENMP
@@ -1357,7 +1346,6 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
     }
 
     double dev_new = eval_deviance_and_weights(W_irls, z_resid);
-    // Step-halving safeguard if deviance increased significantly
     int halvings = 0;
     while ((!std::isfinite(dev_new) || dev_new > dev_old + 1e-6 * (1.0 + std::abs(dev_old))) && halvings < 10) {
       halvings++;
@@ -1377,34 +1365,40 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
     }
     dev_old = dev_new;
 
-    if (rel_change < tol && max_db < std::sqrt(tol)) {
-      // Final tight demeaning pass on X at convergence so XtWX_inv and sandwich meat are exact
-      if (K > 0 && inner_tol > tol * 0.1) {
-        std::memcpy(Y_work.data(), z_resid.data(), na * sizeof(double));
-        std::memcpy(Y_work.data() + na, X.data(), na * P * sizeof(double));
+    if (rel_change < tol && max_db < tol * 100.0) {
+      // Re-evaluate X_tilde and Fisher information A = X_tilde^T W_irls X_tilde at the final converged W_irls
+      std::memcpy(Y_work.data(), z_resid.data(), na * sizeof(double));
+      std::memcpy(Y_work.data() + na, X.data(), na * P * sizeof(double));
+      if (K > 0) {
         build_inv_weights(na, codes, sizes, W_irls.data(), h, inv_h);
         int inner_it = 0;
         demean_matrix_inplace(na, M_work, K, Y_work.data(), W_irls.data(), codes, sizes, h, inv_h,
-                              tol * 0.05, 1000, threads, inner_it);
-        std::fill(A.begin(), A.end(), 0.0);
-        std::fill(b_rhs.begin(), b_rhs.end(), 0.0);
-        for (size_t a = 0; a < P; ++a) {
-          const double* xa = Y_work.data() + (a + 1) * na;
-          double sb = 0.0;
-          for (size_t i = 0; i < na; ++i) sb += W_irls[i] * xa[i] * Y_work[i];
-          b_rhs[a] = sb;
-          for (size_t b = 0; b <= a; ++b) {
-            const double* xb = Y_work.data() + (b + 1) * na;
-            double sa = 0.0;
-            for (size_t i = 0; i < na; ++i) sa += W_irls[i] * xa[i] * xb[i];
-            A[a + b * P] = sa;
-            A[b + a * P] = sa;
-          }
-        }
-        std::vector<double> db2;
-        solve_small_sym(static_cast<int>(P), A, b_rhs, db2, XtWX_inv, kept_idx, 1e-10);
-        for (size_t j = 0; j < P; ++j) beta[j] += db2[j];
+                              tol * 1e-3, 1000, threads, inner_it);
       }
+      std::fill(A.begin(), A.end(), 0.0);
+      std::fill(b_rhs.begin(), b_rhs.end(), 0.0);
+      for (size_t a = 0; a < P; ++a) {
+        const double* xa = Y_work.data() + (a + 1) * na;
+        double sb = 0.0;
+#ifdef _OPENMP
+#pragma omp parallel for reduction(+ : sb) num_threads(threads) if (na > 32768)
+#endif
+        for (size_t i = 0; i < na; ++i) sb += W_irls[i] * xa[i] * Y_work[i];
+        b_rhs[a] = sb;
+        for (size_t b = 0; b <= a; ++b) {
+          const double* xb = Y_work.data() + (b + 1) * na;
+          double sa = 0.0;
+#ifdef _OPENMP
+#pragma omp parallel for reduction(+ : sa) num_threads(threads) if (na > 32768)
+#endif
+          for (size_t i = 0; i < na; ++i) sa += W_irls[i] * xa[i] * xb[i];
+          A[a + b * P] = sa;
+          A[b + a * P] = sa;
+        }
+      }
+      std::vector<double> db_final;
+      solve_small_sym(static_cast<int>(P), A, b_rhs, db_final, XtWX_inv, kept_idx, 1e-10);
+      for (size_t j = 0; j < P; ++j) beta[j] += db_final[j];
       converged = true;
       break;
     }
@@ -1487,8 +1481,8 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
     }
   }
 
-  SEXP out = PROTECT(Rf_allocVector(VECSXP, 11));
-  SEXP names = PROTECT(Rf_allocVector(STRSXP, 11));
+  SEXP out = PROTECT(Rf_allocVector(VECSXP, 12));
+  SEXP names = PROTECT(Rf_allocVector(STRSXP, 12));
   SET_STRING_ELT(names, 0, Rf_mkChar("coef"));
   SET_STRING_ELT(names, 1, Rf_mkChar("kept_idx"));
   SET_STRING_ELT(names, 2, Rf_mkChar("bread"));
@@ -1500,6 +1494,7 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
   SET_STRING_ELT(names, 8, Rf_mkChar("n_fe_levels"));
   SET_STRING_ELT(names, 9, Rf_mkChar("n_clusters"));
   SET_STRING_ELT(names, 10, Rf_mkChar("nested_df"));
+  SET_STRING_ELT(names, 11, Rf_mkChar("keep_row"));
   Rf_setAttrib(out, R_NamesSymbol, names);
   SET_VECTOR_ELT(out, 0, beta_sexp);
   SET_VECTOR_ELT(out, 1, kept_sexp);
@@ -1512,8 +1507,11 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
   SET_VECTOR_ELT(out, 8, levels_sexp);
   SET_VECTOR_ELT(out, 9, Rf_ScalarInteger(n_cl));
   SET_VECTOR_ELT(out, 10, Rf_ScalarInteger(nested_df));
+  SEXP keep_sexp = PROTECT(Rf_allocVector(LGLSXP, static_cast<R_xlen_t>(n)));
+  for (size_t i = 0; i < n; ++i) LOGICAL(keep_sexp)[i] = (keep_row[i] && w_prior[i] > 0.0) ? TRUE : FALSE;
+  SET_VECTOR_ELT(out, 11, keep_sexp);
 
-  UNPROTECT((vcov_code == 1 || vcov_code == 2) ? 7 : 6);
+  UNPROTECT((vcov_code == 1 || vcov_code == 2) ? 8 : 7);
   return out;
 }
 

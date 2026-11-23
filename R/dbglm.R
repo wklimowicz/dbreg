@@ -1,0 +1,807 @@
+# Generalized Linear Models on Database Backends (dbglm)
+#
+# Provides an idiomatic dbglm() estimator supporting:
+# 1. strategy = "compress": 1-query SQL sufficient-statistic grouping for
+#    discrete or cell-constant 0-FE and HDFE models (Poisson, Binomial, Gaussian)
+#    solved via compiled C++17 / OpenMP HDFE-IRLS.
+# 2. strategy = "demean": C++17 / OpenMP HDFE-IRLS on DuckDB (with compressed-cell
+#    fast path on both DuckDB and Spark/remote backends).
+# 3. strategy = "moments": 0-FE SQL sufficient-statistic IRLS (1 ungrouped SQL
+#    aggregation pass per Newton/Fisher step on any DBI backend).
+
+#' Control parameters for dbglm()
+#'
+#' @param glm_tol Relative deviance convergence tolerance (default `1e-8`).
+#' @param score_tol Score convergence tolerance (default `1e-8`).
+#' @param glm_max_iter Maximum number of outer IRLS iterations (default `100L`).
+#' @param step_max_halvings Maximum number of step-halvings per IRLS step (default `25L`).
+#' @param collin_tol Collinearity pivoted-Cholesky/QR tolerance (default `1e-10`).
+#' @param fe_tol Inner fixed-effect demeaning tolerance (default `1e-10`).
+#' @param fe_max_iter Maximum inner fixed-effect solver iterations (default `1000L`).
+#' @param ... Additional control parameters (accepted for compatibility).
+#' @return A list of validated control parameters.
+#' @export
+dbglm_control = function(
+  glm_tol = 1e-8,
+  score_tol = 1e-8,
+  glm_max_iter = 100L,
+  step_max_halvings = 25L,
+  collin_tol = 1e-10,
+  fe_tol = getOption("dbreg.ap_tol", 1e-10),
+  fe_max_iter = 1000L,
+  ...
+) {
+  list(
+    glm_tol = as.numeric(glm_tol),
+    score_tol = as.numeric(score_tol),
+    glm_max_iter = as.integer(glm_max_iter),
+    step_max_halvings = as.integer(step_max_halvings),
+    collin_tol = as.numeric(collin_tol),
+    fe_tol = as.numeric(fe_tol),
+    fe_max_iter = as.integer(fe_max_iter)
+  )
+}
+
+#' Normalize a GLM family specification
+#' @keywords internal
+resolve_dbglm_family = function(family) {
+  if (is.character(family)) {
+    fam_str = tolower(family[1L])
+    family = switch(
+      fam_str,
+      "poisson" = stats::poisson(),
+      "quasipoisson" = stats::poisson(),
+      "binomial" = stats::binomial(),
+      "logit" = stats::binomial(link = "logit"),
+      "probit" = stats::binomial(link = "probit"),
+      "cloglog" = stats::binomial(link = "cloglog"),
+      "gaussian" = stats::gaussian(),
+      "normal" = stats::gaussian(),
+      stop("Unsupported family: ", family[1L], call. = FALSE)
+    )
+  } else if (is.function(family)) {
+    family = family()
+  }
+  if (!inherits(family, "family")) {
+    stop("`family` must be a stats::family object, family function, or character string.", call. = FALSE)
+  }
+  fam_name = tolower(family[["family"]])
+  link_name = tolower(family[["link"]])
+  family_code = if (fam_name %in% c("poisson", "quasipoisson") && link_name == "log") {
+    1L
+  } else if (fam_name %in% c("binomial", "quasibinomial") && link_name == "logit") {
+    2L
+  } else if (fam_name == "gaussian" && link_name == "identity") {
+    3L
+  } else {
+    stop(
+      sprintf("Unsupported family/link combination in dbglm(): %s(%s).", family[["family"]], family[["link"]]),
+      call. = FALSE
+    )
+  }
+  list(
+    family_obj = family,
+    family = fam_name,
+    link = link_name,
+    code = family_code
+  )
+}
+
+#' Parse ssc argument for dbglm (supports character or fixest::ssc list)
+#' @keywords internal
+parse_dbglm_ssc = function(ssc, vcov_type, has_fe = FALSE) {
+  if (is.list(ssc)) {
+    k_adj = isTRUE(ssc[["K.adj"]])
+    k_fixef = if (is.null(ssc[["K.fixef"]])) "nested" else as.character(ssc[["K.fixef"]][1L])
+    if (identical(k_fixef, "nonnested")) k_fixef = "nested"
+    g_adj = if (is.null(ssc[["G.adj"]])) TRUE else isTRUE(ssc[["G.adj"]])
+    return(list(k_adj = k_adj, k_fixef = k_fixef, g_adj = g_adj))
+  }
+  if (is.character(ssc)) {
+    ssc_val = tolower(ssc[1L])
+    if (identical(ssc_val, "nonnested")) ssc_val = "nested"
+    ssc_val = match.arg(ssc_val, c("nested", "full", "none"))
+    if (ssc_val == "none") {
+      return(list(k_adj = FALSE, k_fixef = "none", g_adj = FALSE))
+    }
+    return(list(
+      k_adj = (isTRUE(has_fe) || vcov_type != "iid"),
+      k_fixef = ssc_val,
+      g_adj = TRUE
+    ))
+  }
+  stop("`ssc` must be 'nested', 'full', 'none', or a list.", call. = FALSE)
+}
+
+#' Build coefficient table for dbglm fits
+#' @keywords internal
+gen_coeftable_glm = function(betahat, vcov_mat, df_residual, family_code) {
+  coefs = as.numeric(betahat)
+  names(coefs) = standardize_coef_names(rownames(betahat))
+  ses = sqrt(pmax(Matrix::diag(vcov_mat), 0))
+  stats_val = coefs / ses
+  pvals = if (family_code == 3L) {
+    2 * stats::pt(-abs(stats_val), max(df_residual, 1))
+  } else {
+    2 * stats::pnorm(-abs(stats_val))
+  }
+  cbind(estimate = coefs, std.error = ses, statistic = stats_val, p.value = pvals)
+}
+
+#' Compute GLM variance-covariance matrix from bread and optional score meat
+#' @keywords internal
+compute_glm_vcov = function(
+  vcov_type,
+  bread,
+  meat,
+  family_code,
+  deviance,
+  df_res,
+  n_total,
+  n_params,
+  n_clusters,
+  ssc_parsed
+) {
+  if (vcov_type == "iid") {
+    if (family_code == 3L) {
+      disp = deviance / max(df_res, 1)
+      scale_k = 1.0
+    } else {
+      disp = 1.0
+      scale_k = if (isTRUE(ssc_parsed[["k_adj"]])) ((n_total - 1) / max(n_total - n_params, 1)) else 1.0
+    }
+    vcov_mat = (disp * scale_k) * bread
+    attr(vcov_mat, "type") = "iid"
+  } else if (vcov_type == "hc1") {
+    scale_k = if (isTRUE(ssc_parsed[["k_adj"]])) (n_total / max(n_total - n_params, 1)) else 1.0
+    vcov_mat = as.matrix(scale_k * (bread %*% meat %*% bread))
+    attr(vcov_mat, "type") = "hc1"
+  } else if (vcov_type == "cluster") {
+    g_scale = if (isTRUE(ssc_parsed[["g_adj"]]) && n_clusters > 1) (n_clusters / (n_clusters - 1)) else 1.0
+    k_scale = if (isTRUE(ssc_parsed[["k_adj"]])) ((n_total - 1) / max(n_total - n_params, 1)) else 1.0
+    vcov_mat = as.matrix((g_scale * k_scale) * (bread %*% meat %*% bread))
+    attr(vcov_mat, "type") = "cluster"
+    attr(vcov_mat, "n_clusters") = n_clusters
+  } else {
+    stop("Unsupported vcov_type: ", vcov_type, call. = FALSE)
+  }
+  dimnames(vcov_mat) = dimnames(bread)
+  vcov_mat
+}
+
+#' Fit a Generalized Linear Model on a Database Backend
+#'
+#' Estimates Poisson (log-link / PPML), Binomial (logit-link), or Gaussian
+#' (identity-link) generalized linear models with optional high-dimensional
+#' fixed effects on a database connection (DuckDB, Apache Spark / Databricks,
+#' Postgres, etc.) or in-memory data frame.
+#'
+#' @inheritParams dbreg
+#' @param family A [stats::family] object (`poisson()`, `binomial()`, `gaussian()`),
+#'   family function, or character string (`"poisson"`, `"binomial"`, `"logit"`, `"gaussian"`).
+#' @param offset Optional character column name or one-sided formula (`~offset_col`)
+#'   specifying an offset with coefficient fixed to 1.
+#' @param fixef_rm Fixed-effect separation/singleton policy: `"none"` (default),
+#'   `"perfect_fit"` (drops separated FE groups with zero outcome sum in Poisson
+#'   or all-0/all-1 outcome in Binomial), `"singletons"`, or `"both"`.
+#' @param strategy Execution strategy: `"auto"` (default), `"compress"`
+#'   (1-query SQL sufficient-statistic cell grouping + C++ HDFE-IRLS), `"demean"`
+#'   (C++17 / OpenMP HDFE-IRLS), or `"moments"` (0-FE SQL sufficient-statistic IRLS).
+#' @param tol Outer IRLS convergence tolerance (default `1e-8`).
+#' @param max_iter Maximum outer IRLS iterations (default `100L`).
+#' @param control Optional control list from [dbglm_control()].
+#' @return An object of class `c("dbglm", "dbreg")`.
+#' @export
+dbglm = function(
+  fml,
+  conn = NULL,
+  table = NULL,
+  data = NULL,
+  path = NULL,
+  family = stats::poisson(),
+  weights = NULL,
+  offset = NULL,
+  vcov = "iid",
+  cluster = NULL,
+  ssc = c("nested", "full", "none"),
+  fixef_rm = c("none", "perfect_fit", "singletons", "both"),
+  strategy = c("auto", "compress", "moments", "demean"),
+  compress_ratio = NULL,
+  compress_nmax = 250000L,
+  tol = 1e-8,
+  max_iter = 100L,
+  control = NULL,
+  sql_only = FALSE,
+  data_only = FALSE,
+  drop_missings = TRUE,
+  verbose = getOption("dbreg.verbose", FALSE),
+  ...
+) {
+  strategy = match.arg(strategy)
+  fixef_rm = match.arg(fixef_rm)
+  fam_info = resolve_dbglm_family(family)
+
+  if (!is.null(control)) {
+    ctrl = do.call(dbglm_control, control)
+    tol = ctrl[["glm_tol"]]
+    max_iter = ctrl[["glm_max_iter"]]
+  }
+  if (inherits(weights, "formula")) weights = all.vars(weights)[1L]
+  if (inherits(offset, "formula")) offset = all.vars(offset)[1L]
+
+  vcov_parsed = parse_vcov_args(vcov, cluster, valid_types = c("iid", "hc1", "hetero"))
+  vcov_type_req = if (identical(vcov_parsed[["vcov_type"]], "hetero")) "hc1" else vcov_parsed[["vcov_type"]]
+  cluster_var = vcov_parsed[["cluster_var"]]
+  has_fe_fml = length(Formula(fml))[2L] > 1L
+  ssc_parsed = parse_dbglm_ssc(ssc, vcov_type_req, has_fe = has_fe_fml)
+
+  inputs = new.env(parent = emptyenv())
+  env2env(
+    environment(),
+    inputs,
+    c(
+      "fml", "conn", "table", "data", "path", "weights", "offset",
+      "vcov_type_req", "cluster_var", "ssc", "ssc_parsed", "fixef_rm",
+      "strategy", "sql_only", "data_only", "compress_ratio", "compress_nmax",
+      "drop_missings", "verbose", "fam_info", "tol", "max_iter"
+    )
+  )
+  inputs[["caller"]] = "dbglm"
+  on.exit(release_db_setup(inputs[["conn"]], inputs[["own_conn"]], inputs[["registered_table"]]), add = TRUE)
+
+  process_dbglm_inputs(inputs)
+
+  table_ref = sub("^FROM\\s+", "", inputs[["from_statement"]], ignore.case = TRUE)
+  sql_design = sql_model_matrix(
+    inputs[["fml"]],
+    inputs[["conn"]],
+    table_ref,
+    expand = "all",
+    fe_vars = inputs[["fe"]],
+    intercept = inputs[["intercept"]],
+    schema_cache = inputs[["schema_zero"]]
+  )
+  xvars_sql = sql_design[["select_exprs"]]
+  xvar_names = sql_design[["aliases"]]
+  register_factor_display(inputs, sql_design[["factor_levels"]], sql_design[["level_aliases"]], sql_design[["i_columns"]])
+
+  result = execute_dbglm_fit(inputs, xvars_sql, xvar_names)
+  finalize_dbreg_result(result, inputs, result[["strategy"]], class = c("dbglm", "dbreg"))
+}
+
+#' Process and validate dbglm inputs
+#' @keywords internal
+process_dbglm_inputs = function(inputs) {
+  env2env(
+    inputs,
+    environment(),
+    c("fml", "conn", "table", "data", "path", "weights", "offset", "cluster_var", "drop_missings")
+  )
+  db_setup = setup_db_connection(conn, table, data, path, caller = "dbglm")
+  conn = db_setup[["conn"]]
+  own_conn = db_setup[["own_conn"]]
+  registered_table = db_setup[["registered_table"]]
+  env2env(environment(), inputs, c("conn", "own_conn", "registered_table"))
+  from_statement = db_setup[["from_statement"]]
+
+  fml_parsed = parse_regression_formula(fml)
+  weights_display = weights
+
+  src = safe_source(conn, from_statement, c(model_vars(fml_parsed[["fml"]]), weights, offset, cluster_var))
+  from_statement = src[["from_statement"]]
+  name_map = src[["map"]]
+  source_map = name_map
+  fml_parsed = parse_regression_formula(src[["to_safe"]](fml))
+  weights = src[["to_safe"]](weights)
+  offset = src[["to_safe"]](offset)
+  cluster_var = src[["to_safe"]](cluster_var)
+  fml = fml_parsed[["fml"]]
+  yvar = fml_parsed[["yvar"]]
+  xvars = fml_parsed[["xvars"]]
+  term_labels = fml_parsed[["term_labels"]]
+  has_interactions = fml_parsed[["has_interactions"]]
+  fe = fml_parsed[["fe"]]
+  intercept = fml_parsed[["has_intercept"]] && length(fe) == 0L
+
+  validate_weights(if (is.null(data)) weights else weights_display, data, conn, from_statement)
+
+  from_statement = filter_estimation_sample(
+    from_statement,
+    vars = c(yvar, xvars, fe, offset, cluster_var),
+    weights = weights,
+    drop_missings = drop_missings
+  )
+
+  all_model_vars = unique(c(yvar, xvars, fe, offset, cluster_var, weights))
+  all_model_vars = all_model_vars[!is.na(all_model_vars) & nzchar(all_model_vars)]
+  backend_name = detect_backend(conn)[["name"]]
+  sample_df = tryCatch(
+    dbGetQuery(conn, sql_limit(paste("SELECT", paste(all_model_vars, collapse = ", "), from_statement), 256L, backend_name)),
+    error = function(e) NULL
+  )
+  schema_zero = if (!is.null(sample_df)) sample_df[0L, , drop = FALSE] else NULL
+
+  env2env(
+    environment(),
+    inputs,
+    c(
+      "fml", "yvar", "xvars", "term_labels", "has_interactions", "intercept", "fe",
+      "from_statement", "weights", "offset", "cluster_var", "name_map", "source_map",
+      "sample_df", "schema_zero"
+    )
+  )
+  invisible(inputs)
+}
+
+#' Execute dbglm estimation via compress, C++ HDFE-IRLS, or 0-FE SQL moments IRLS
+#' @keywords internal
+execute_dbglm_fit = function(inputs, xvars_sql, xvar_names) {
+  conn = inputs[["conn"]]
+  backend = detect_backend(conn)[["name"]]
+  fe = inputs[["fe"]]
+  yvar = inputs[["yvar"]]
+  weights = inputs[["weights"]]
+  offset = inputs[["offset"]]
+  vcov_type_req = inputs[["vcov_type_req"]]
+  cluster_var = if (identical(vcov_type_req, "cluster")) inputs[["cluster_var"]] else NULL
+  fam_info = inputs[["fam_info"]]
+  family_code = fam_info[["code"]]
+  strategy = inputs[["strategy"]]
+  from_statement = inputs[["from_statement"]]
+  intercept = isTRUE(inputs[["intercept"]])
+  tol = inputs[["tol"]]
+  max_iter = inputs[["max_iter"]]
+  fixef_rm = inputs[["fixef_rm"]]
+  ssc_parsed = inputs[["ssc_parsed"]]
+  threads = as.integer(getOption("dbreg.threads", 4L))
+  if (!is.finite(threads) || threads < 1L) threads = 4L
+
+  # 1. Try 1-query SQL sufficient-statistic cell compression ("compress")
+  # Applies to both 0-FE and K-FE models whenever cells repeat!
+  try_compress = strategy %in% c("auto", "compress", "demean") &&
+                 is.null(offset) &&
+                 (vcov_type_req == "iid" || (vcov_type_req == "hc1" && length(fe) == 0L))
+  if (try_compress) {
+    comp_res = execute_dbglm_compress(inputs, xvars_sql, xvar_names, threads)
+    if (!is.null(comp_res)) {
+      return(comp_res)
+    }
+    if (identical(strategy, "compress")) {
+      stop("[dbglm] strategy = 'compress' exceeded compress_nmax or could not group cells.", call. = FALSE)
+    }
+  }
+
+  # 2. If 0-FE and strategy == "moments" (or remote backend where cells don't compress):
+  # run 1-pass-per-iteration SQL sufficient-statistic IRLS!
+  if (length(fe) == 0L && (identical(strategy, "moments") || !identical(backend, "duckdb"))) {
+    return(execute_dbglm_sql_moments(inputs, xvars_sql, xvar_names))
+  }
+
+  # 3. Row-level C++17 / OpenMP HDFE-IRLS solver
+  x_cols = paste0("__x", seq_along(xvar_names))
+  fe_cols = paste0("__fe", seq_along(fe))
+  cast_dbl = function(x) sql_cast_double(x, conn)
+  sel = c(
+    paste0(cast_dbl(yvar), " AS __y"),
+    sprintf("%s AS %s", vapply(xvars_sql, cast_dbl, character(1)), x_cols),
+    if (length(fe)) sprintf("%s AS %s", fe, fe_cols),
+    if (!is.null(weights)) paste0(cast_dbl(weights), " AS __w"),
+    if (!is.null(offset)) paste0(cast_dbl(offset), " AS __off"),
+    if (!is.null(cluster_var)) paste0(cluster_var, " AS __cl")
+  )
+  sql = paste0("SELECT ", paste(sel, collapse = ", "), " ", from_statement)
+  if (isTRUE(inputs[["sql_only"]])) {
+    return(sql)
+  }
+  df = dbGetQuery(conn, sql)
+  if (isTRUE(inputs[["data_only"]])) {
+    return(df)
+  }
+  n_total = as.numeric(nrow(df))
+  if (n_total < 1) {
+    stop("[dbglm] No observations in estimation sample.", call. = FALSE)
+  }
+
+  x_list = unname(as.list(df[x_cols]))
+  all_x_names = xvar_names
+  if (intercept && length(fe) == 0L) {
+    x_list = c(list(rep(1.0, nrow(df))), x_list)
+    all_x_names = c("(Intercept)", xvar_names)
+  }
+  fe_list = if (length(fe)) unname(as.list(df[fe_cols])) else list()
+  vcov_code = switch(vcov_type_req, "iid" = 0L, "hc1" = 1L, "cluster" = 2L, 0L)
+
+  res = .Call(
+    "dbreg_glm_hdfe_irls_cpp",
+    df[["__y"]],
+    x_list,
+    fe_list,
+    if (!is.null(weights)) df[["__w"]] else NULL,
+    if (!is.null(offset)) df[["__off"]] else NULL,
+    if (!is.null(cluster_var)) df[["__cl"]] else NULL,
+    as.integer(family_code),
+    as.integer(vcov_code),
+    as.numeric(tol),
+    as.integer(max_iter),
+    as.integer(threads),
+    as.logical(fixef_rm %in% c("perfect_fit", "both")),
+    PACKAGE = "dbreg"
+  )
+
+  keep_mask = res[["keep_row"]]
+  n_active = if (!is.null(keep_mask)) sum(as.logical(keep_mask)) else n_total
+
+  finalize_cpp_glm_output(
+    res = res,
+    inputs = inputs,
+    all_x_names = all_x_names,
+    n_total = as.numeric(n_active),
+    n_rows_sql = sum(as.logical(keep_mask)),
+    sql = sql,
+    chosen_strategy = if (length(fe) > 0L) "demean" else "moments"
+  )
+}
+
+#' Execute 1-query SQL sufficient-statistic compressed dbglm
+#' @keywords internal
+execute_dbglm_compress = function(inputs, xvars_sql, xvar_names, threads = 4L) {
+  conn = inputs[["conn"]]
+  backend = detect_backend(conn)[["name"]]
+  fe = inputs[["fe"]]
+  yvar = inputs[["yvar"]]
+  weights = inputs[["weights"]]
+  from_statement = inputs[["from_statement"]]
+  strategy = inputs[["strategy"]]
+  c_max = as.integer(min(inputs[["compress_nmax"]], 300000L))
+
+  x_cols = paste0("__x", seq_along(xvar_names))
+  fe_cols = if (length(fe)) paste0("__fe", seq_along(fe)) else character(0)
+  cast_dbl = function(x) sql_cast_double(x, conn)
+
+  base_select = c(
+    paste0(cast_dbl(yvar), " AS __y_in"),
+    sprintf("%s AS %s", vapply(xvars_sql, cast_dbl, character(1)), x_cols),
+    if (length(fe)) sprintf("%s AS %s", fe, fe_cols),
+    if (!is.null(weights)) paste0(cast_dbl(weights), " AS __w_in")
+  )
+  group_cols = c(x_cols, fe_cols)
+  group_expr = paste(group_cols, collapse = ", ")
+  base_subq = paste0("SELECT ", paste(base_select, collapse = ", "), " ", from_statement)
+
+  # When strategy != "compress", check a fast 4096-row prefix probe first
+  if (!identical(strategy, "compress") && !isTRUE(inputs[["sql_only"]])) {
+    sample_df = inputs[["sample_df"]]
+    if (is.null(sample_df) || nrow(sample_df) >= 256L) {
+      probe_sql = paste0(
+        "SELECT CAST(COUNT(*) AS BIGINT) AS g FROM (SELECT DISTINCT ", group_expr,
+        " FROM (", sql_limit(base_subq, 4096L, backend), ") s) t"
+      )
+      g_probe = tryCatch(as.numeric(dbGetQuery(conn, probe_sql)[["g"]]), error = function(e) NA_real_)
+      if (!is.finite(g_probe) || g_probe >= 4096L) {
+        return(NULL)
+      }
+    }
+  }
+
+  agg_terms = if (is.null(weights)) {
+    c(
+      "CAST(COUNT(*) AS BIGINT) AS __n",
+      paste0(cast_dbl("COUNT(*)"), " AS __w"),
+      "AVG(__y_in) AS __y"
+    )
+  } else {
+    c(
+      "CAST(COUNT(*) AS BIGINT) AS __n",
+      "SUM(__w_in) AS __w",
+      "SUM(__w_in * __y_in) / SUM(__w_in) AS __y"
+    )
+  }
+
+  raw_cell_sql = paste0(
+    "WITH base AS (\n  ", base_subq, "\n)\n",
+    "SELECT ", group_expr, ", ", paste(agg_terms, collapse = ", "),
+    "\nFROM base\nGROUP BY ", group_expr
+  )
+  if (isTRUE(inputs[["sql_only"]])) {
+    return(raw_cell_sql)
+  }
+  cell_sql = sql_limit(raw_cell_sql, c_max + 1L, backend)
+  cells = tryCatch(dbGetQuery(conn, cell_sql), error = function(e) NULL)
+  if (is.null(cells) || !nrow(cells) || nrow(cells) > c_max) {
+    return(NULL)
+  }
+  if (isTRUE(inputs[["data_only"]])) {
+    return(cells)
+  }
+
+  n_total = sum(as.numeric(cells[["__n"]]))
+  if (!identical(strategy, "compress") && nrow(cells) > 0.85 * n_total && n_total >= 1000) {
+    return(NULL)
+  }
+
+  intercept = isTRUE(inputs[["intercept"]])
+  x_list = lapply(x_cols, function(col) as.numeric(cells[[col]]))
+  all_x_names = xvar_names
+  if (intercept && length(fe) == 0L) {
+    x_list = c(list(rep(1.0, nrow(cells))), x_list)
+    all_x_names = c("(Intercept)", xvar_names)
+  }
+  fe_list = if (length(fe)) unname(as.list(cells[fe_cols])) else list()
+  vcov_type_req = inputs[["vcov_type_req"]]
+  vcov_code = switch(vcov_type_req, "iid" = 0L, "hc1" = 1L, "cluster" = 2L, 0L)
+
+  res = .Call(
+    "dbreg_glm_hdfe_irls_cpp",
+    as.numeric(cells[["__y"]]),
+    x_list,
+    fe_list,
+    as.numeric(cells[["__w"]]),
+    NULL,
+    NULL,
+    as.integer(inputs[["fam_info"]][["code"]]),
+    as.integer(vcov_code),
+    as.numeric(inputs[["tol"]]),
+    as.integer(inputs[["max_iter"]]),
+    as.integer(threads),
+    as.logical(inputs[["fixef_rm"]] %in% c("perfect_fit", "both")),
+    PACKAGE = "dbreg"
+  )
+
+  keep_mask = res[["keep_row"]]
+  n_active = if (!is.null(keep_mask)) sum(as.numeric(cells[["__n"]])[as.logical(keep_mask)]) else n_total
+
+  finalize_cpp_glm_output(
+    res = res,
+    inputs = inputs,
+    all_x_names = all_x_names,
+    n_total = n_active,
+    n_rows_sql = nrow(cells),
+    sql = raw_cell_sql,
+    chosen_strategy = "compress"
+  )
+}
+
+#' Execute 0-FE SQL sufficient-statistic IRLS ("moments" strategy)
+#' @keywords internal
+execute_dbglm_sql_moments = function(inputs, xvars_sql, xvar_names) {
+  conn = inputs[["conn"]]
+  yvar = inputs[["yvar"]]
+  weights = inputs[["weights"]]
+  offset = inputs[["offset"]]
+  from_statement = inputs[["from_statement"]]
+  intercept = isTRUE(inputs[["intercept"]])
+  fam_info = inputs[["fam_info"]]
+  family_code = fam_info[["code"]]
+  tol = inputs[["tol"]]
+  max_iter = inputs[["max_iter"]]
+  vcov_type_req = inputs[["vcov_type_req"]]
+  ssc_parsed = inputs[["ssc_parsed"]]
+
+  cast_dbl = function(x) sql_cast_double(x, conn)
+  x_cols = paste0("__x", seq_along(xvar_names))
+  base_cols = c(
+    paste0(cast_dbl(yvar), " AS __y"),
+    sprintf("%s AS %s", vapply(xvars_sql, cast_dbl, character(1)), x_cols),
+    if (!is.null(weights)) paste0(cast_dbl(weights), " AS __w") else "1.0 AS __w",
+    if (!is.null(offset)) paste0(cast_dbl(offset), " AS __off") else "0.0 AS __off"
+  )
+  base_cte = paste0("WITH base AS (\n  SELECT ", paste(base_cols, collapse = ", "), " ", from_statement, "\n)")
+
+  all_x_sql = c(if (intercept) "1.0", x_cols)
+  all_x_names = c(if (intercept) "(Intercept)", xvar_names)
+  p = length(all_x_names)
+
+  if (isTRUE(inputs[["sql_only"]])) {
+    return(paste0(base_cte, "\nSELECT COUNT(*) AS n_total, SUM(__w * __y) AS sum_wy FROM base"))
+  }
+
+  init_df = dbGetQuery(
+    conn,
+    paste0(base_cte, "\nSELECT CAST(COUNT(*) AS BIGINT) AS n_total, SUM(__w) AS sum_w, SUM(__w * __y) AS sum_wy FROM base")
+  )
+  n_total = as.numeric(init_df[["n_total"]])
+  sum_w = as.numeric(init_df[["sum_w"]])
+  y_mean = as.numeric(init_df[["sum_wy"]]) / max(sum_w, 1e-30)
+
+  beta = rep(0.0, p)
+  if (intercept) {
+    beta[1L] = if (family_code == 1L) {
+      log(max(y_mean, 1e-3))
+    } else if (family_code == 2L) {
+      p0 = min(max(y_mean, 1e-4), 1 - 1e-4)
+      log(p0 / (1 - p0))
+    } else {
+      y_mean
+    }
+  }
+
+  dev_old = Inf
+  converged = FALSE
+  XtWX_inv = diag(p)
+  kept_names = all_x_names
+  dropped_names = character(0)
+  last_sql = ""
+
+  for (it in seq_len(max_iter)) {
+    lin_terms = sprintf("(%.17g * %s)", beta, all_x_sql)
+    eta_sql = paste0("(__off + ", paste(lin_terms, collapse = " + "), ")")
+    if (family_code == 1L) {
+      mu_sql = paste0("EXP(LEAST(GREATEST(", eta_sql, ", -35.0), 35.0))")
+      w_irls_sql = "(__w * __mu)"
+      s_sql = "(__w * (__y - __mu))"
+      dev_sql = "SUM(2.0 * __w * (CASE WHEN __y > 0 THEN __y * LN(__y / __mu) ELSE 0.0 END - (__y - __mu))) AS dev"
+    } else if (family_code == 2L) {
+      mu_sql = paste0("(1.0 / (1.0 + EXP(-LEAST(GREATEST(", eta_sql, ", -30.0), 30.0))))")
+      w_irls_sql = "(__w * __mu * (1.0 - __mu))"
+      s_sql = "(__w * (__y - __mu))"
+      dev_sql = paste0(
+        "SUM(2.0 * __w * (CASE WHEN __y > 0 THEN __y * LN(__y / GREATEST(__mu, 1e-15)) ELSE 0.0 END + ",
+        "CASE WHEN __y < 1 THEN (1.0 - __y) * LN((1.0 - __y) / GREATEST(1.0 - __mu, 1e-15)) ELSE 0.0 END)) AS dev"
+      )
+    } else {
+      mu_sql = eta_sql
+      w_irls_sql = "__w"
+      s_sql = "(__w * (__y - __mu))"
+      dev_sql = "SUM(__w * (__y - __mu) * (__y - __mu)) AS dev"
+    }
+
+    grad_terms = vapply(seq_len(p), function(i) sprintf("SUM(%s * __s) AS g_%d", all_x_sql[i], i), character(1))
+    info_terms = character()
+    for (i in seq_len(p)) {
+      for (j in seq_len(i)) {
+        info_terms = c(info_terms, sprintf("SUM(__wi * %s * %s) AS h_%d_%d", all_x_sql[i], all_x_sql[j], i, j))
+      }
+    }
+    step_sql = paste0(
+      base_cte, ",\nwork0 AS (\n  SELECT ", paste(x_cols, collapse = ", "),
+      ", __y, __w, ", mu_sql, " AS __mu FROM base\n),\n",
+      "work AS (\n  SELECT *, ", w_irls_sql, " AS __wi, ", s_sql, " AS __s FROM work0\n)\n",
+      "SELECT ", dev_sql, ", ", paste(c(grad_terms, info_terms), collapse = ", "), " FROM work"
+    )
+    last_sql = step_sql
+    step_df = dbGetQuery(conn, step_sql)
+    dev_new = as.numeric(step_df[["dev"]])
+    g_vec = vapply(seq_len(p), function(i) as.numeric(step_df[[sprintf("g_%d", i)]]), numeric(1))
+    H_mat = matrix(0.0, p, p, dimnames = list(all_x_names, all_x_names))
+    for (i in seq_len(p)) {
+      for (j in seq_len(i)) {
+        val = as.numeric(step_df[[sprintf("h_%d_%d", i, j)]])
+        H_mat[i, j] = val
+        H_mat[j, i] = val
+      }
+    }
+
+    collin = detect_collinearity(H_mat, matrix(g_vec, ncol = 1L), verbose = FALSE)
+    kept_names = collin[["keep_names"]]
+    dropped_names = collin[["drop_names"]]
+    sol = solve_with_fallback(collin[["XtX"]], collin[["Xty"]])
+    XtWX_inv = sol[["XtX_inv"]]
+    delta = rep(0.0, p)
+    names(delta) = all_x_names
+    delta[kept_names] = as.numeric(sol[["betahat"]])
+
+    rel_change = abs(dev_new - dev_old) / (0.1 + abs(dev_new))
+    max_db = max(abs(delta) / (1.0 + abs(beta)))
+    beta = beta + delta
+    dev_old = dev_new
+    if (it > 1L && rel_change < tol && max_db < sqrt(tol)) {
+      converged = TRUE
+      break
+    }
+  }
+
+  betahat = matrix(beta[kept_names], ncol = 1L, dimnames = list(kept_names, "estimate"))
+  p_kept = length(kept_names)
+  df_res = max(n_total - p_kept, 1)
+
+  vcov_mat = compute_glm_vcov(
+    vcov_type = "iid",
+    bread = XtWX_inv,
+    meat = NULL,
+    family_code = family_code,
+    deviance = dev_old,
+    df_res = df_res,
+    n_total = n_total,
+    n_params = p_kept,
+    n_clusters = 0L,
+    ssc_parsed = ssc_parsed
+  )
+  coeftable = gen_coeftable_glm(betahat, vcov_mat, df_res, family_code)
+
+  list(
+    coeftable = coeftable,
+    vcov = vcov_mat,
+    fml = inputs[["fml"]],
+    yvar = yvar,
+    xvars = standardize_coef_names(setdiff(kept_names, "(Intercept)")),
+    collin.var = standardize_coef_names(dropped_names),
+    fe = NULL,
+    weights = weights,
+    offset = offset,
+    family = fam_info[["family_obj"]],
+    deviance = dev_old,
+    null.deviance = NA_real_,
+    iterations = it,
+    converged = converged,
+    query_string = last_sql,
+    nobs = 1L,
+    nobs_orig = n_total,
+    strategy = "moments",
+    df_residual = df_res,
+    n_fe_levels = NULL
+  )
+}
+
+#' Assemble final dbglm result list from C++ solver output
+#' @keywords internal
+finalize_cpp_glm_output = function(res, inputs, all_x_names, n_total, n_rows_sql, sql, chosen_strategy) {
+  kept_idx = as.integer(res[["kept_idx"]])
+  kept_names = all_x_names[kept_idx]
+  dropped_names = setdiff(all_x_names, kept_names)
+  betahat = matrix(as.numeric(res[["coef"]]), ncol = 1L, dimnames = list(kept_names, "estimate"))
+  bread = res[["bread"]]
+  dimnames(bread) = list(kept_names, kept_names)
+  meat = res[["meat"]]
+  if (!is.null(meat)) {
+    dimnames(meat) = list(kept_names, kept_names)
+  }
+
+  fe = inputs[["fe"]]
+  n_fe = length(fe)
+  n_fe_levels = if (n_fe > 0L) as.numeric(res[["n_fe_levels"]]) else NULL
+  df_fe = if (n_fe > 0L) (sum(n_fe_levels) - (n_fe - 1L)) else 0
+  p_kept = length(kept_names)
+  df_res = max(n_total - p_kept - df_fe, 1)
+
+  ssc_parsed = inputs[["ssc_parsed"]]
+  k_fixef = ssc_parsed[["k_fixef"]]
+  n_params = if (identical(k_fixef, "none")) {
+    p_kept
+  } else if (identical(k_fixef, "nested") && identical(inputs[["vcov_type_req"]], "cluster")) {
+    p_kept + df_fe - as.numeric(res[["nested_df"]])
+  } else {
+    p_kept + df_fe
+  }
+
+  family_code = inputs[["fam_info"]][["code"]]
+  deviance = as.numeric(res[["deviance"]])
+  vcov_mat = compute_glm_vcov(
+    vcov_type = inputs[["vcov_type_req"]],
+    bread = bread,
+    meat = meat,
+    family_code = family_code,
+    deviance = deviance,
+    df_res = df_res,
+    n_total = n_total,
+    n_params = n_params,
+    n_clusters = as.integer(res[["n_clusters"]]),
+    ssc_parsed = ssc_parsed
+  )
+  attr(vcov_mat, "deviance") = deviance
+  attr(vcov_mat, "null.deviance") = as.numeric(res[["null_deviance"]])
+
+  coeftable = gen_coeftable_glm(betahat, vcov_mat, df_res, family_code)
+
+  list(
+    coeftable = coeftable,
+    vcov = vcov_mat,
+    fml = inputs[["fml"]],
+    yvar = inputs[["yvar"]],
+    xvars = standardize_coef_names(setdiff(kept_names, "(Intercept)")),
+    collin.var = standardize_coef_names(dropped_names),
+    fe = fe,
+    weights = inputs[["weights"]],
+    offset = inputs[["offset"]],
+    family = inputs[["fam_info"]][["family_obj"]],
+    deviance = deviance,
+    null.deviance = as.numeric(res[["null_deviance"]]),
+    iterations = as.integer(res[["iterations"]]),
+    converged = isTRUE(res[["converged"]]),
+    query_string = sql,
+    nobs = as.integer(n_rows_sql),
+    nobs_orig = n_total,
+    strategy = chosen_strategy,
+    df_residual = df_res,
+    n_fe_levels = n_fe_levels
+  )
+}

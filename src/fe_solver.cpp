@@ -1318,6 +1318,7 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
   double rel_change = 1.0;
   bool converged = false;
   int outer_iters = 0;
+  int sep_rounds = 0;
 
   std::vector<std::vector<double>> h, inv_h;
 
@@ -1394,6 +1395,139 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
       if (rdb > max_db) max_db = rdb;
     }
     dev_old = dev_new;
+
+    // CGZ iterative separation detection for high-order/joint separation in HDFE Poisson & Binomial
+    if (fixef_rm_perfect && K > 0 && (family_code == 1 || is_binomial) &&
+        it >= 5 && sep_rounds < 20 && !(rel_change < tol && max_db < tol * 10.0)) {
+      const double eta_lo = (family_code == 4) ? -5.0 : -11.0;
+      const double eta_hi = (family_code == 4) ? 5.0 : ((family_code == 5) ? 2.4 : 11.0);
+      size_t n_sep_now = 0;
+      for (size_t i = 0; i < na; ++i) {
+        bool sep = (y[i] <= 0.0 && eta[i] < eta_lo) ||
+                   (is_binomial && y[i] >= 1.0 && eta[i] > eta_hi);
+        if (sep) {
+          keep_row[active_idx[i]] = 0;
+          n_sep_now++;
+        }
+      }
+      if (n_sep_now > 0) {
+        // Cascade 1D group-sum pruning after removing jointly-separated rows
+        bool changed = true;
+        while (changed) {
+          changed = false;
+          for (size_t k = 0; k < K; ++k) {
+            int32_t G = raw_sizes[k];
+            std::vector<double> g_wy(static_cast<size_t>(G), 0.0);
+            std::vector<double> g_w(static_cast<size_t>(G), 0.0);
+            const int32_t* ck = raw_codes[k].data();
+            for (size_t i = 0; i < n; ++i) {
+              if (!keep_row[i]) continue;
+              g_wy[ck[i]] += w_prior[i] * y_in[i];
+              g_w[ck[i]] += w_prior[i];
+            }
+            for (size_t i = 0; i < n; ++i) {
+              if (!keep_row[i]) continue;
+              int32_t g = ck[i];
+              bool drop = (g_w[g] <= 0.0) || (g_wy[g] <= 0.0) ||
+                          (is_binomial && g_wy[g] >= g_w[g]);
+              if (drop) {
+                keep_row[i] = 0;
+                changed = true;
+              }
+            }
+          }
+        }
+        // Compact surviving active rows while preserving their warm-started eta
+        std::vector<size_t> new_active_idx;
+        std::vector<double> new_eta;
+        new_active_idx.reserve(na);
+        new_eta.reserve(na);
+        for (size_t i = 0; i < na; ++i) {
+          size_t orig = active_idx[i];
+          if (keep_row[orig] && w_prior[orig] > 0.0) {
+            new_active_idx.push_back(orig);
+            new_eta.push_back(eta[i]);
+          }
+        }
+        if (new_active_idx.empty()) Rf_error("No active observations remaining after separation trimming.");
+        active_idx.swap(new_active_idx);
+        eta.swap(new_eta);
+        na = active_idx.size();
+        y.resize(na);
+        w.resize(na);
+        offset.resize(na);
+        mu.resize(na);
+        W_irls.resize(na);
+        z_resid.resize(na);
+        Y_work.resize(na * M_work);
+        X.resize(na * P);
+        sum_w = 0.0;
+        sum_wy = 0.0;
+        for (size_t i = 0; i < na; ++i) {
+          size_t src = active_idx[i];
+          y[i] = y_in[src];
+          w[i] = w_prior[src];
+          offset[i] = off_in[src];
+          sum_w += w[i];
+          sum_wy += w[i] * y[i];
+        }
+        y_mean = (sum_w > 0.0) ? (sum_wy / sum_w) : 0.5;
+        for (size_t j = 0; j < P; ++j) {
+          const double* src_col = X_in.data() + j * n;
+          double* dst_col = X.data() + j * na;
+          for (size_t i = 0; i < na; ++i) dst_col[i] = src_col[active_idx[i]];
+        }
+        for (size_t k = 0; k < K; ++k) {
+          codes[k].resize(na);
+          std::vector<int32_t> remap(static_cast<size_t>(raw_sizes[k]), -1);
+          int32_t next_id = 0;
+          const int32_t* ck = raw_codes[k].data();
+          for (size_t i = 0; i < na; ++i) {
+            int32_t old_g = ck[active_idx[i]];
+            int32_t id = remap[old_g];
+            if (id < 0) {
+              id = next_id++;
+              remap[old_g] = id;
+            }
+            codes[k][i] = id;
+          }
+          sizes[k] = next_id;
+        }
+        if (!raw_cl.empty()) {
+          cl_codes.resize(na);
+          int32_t max_raw_cl = 0;
+          for (size_t i = 0; i < n; ++i) if (raw_cl[i] + 1 > max_raw_cl) max_raw_cl = raw_cl[i] + 1;
+          std::vector<int32_t> remap(static_cast<size_t>(max_raw_cl), -1);
+          n_cl = 0;
+          for (size_t i = 0; i < na; ++i) {
+            int32_t old_c = raw_cl[active_idx[i]];
+            int32_t id = remap[old_c];
+            if (id < 0) {
+              id = n_cl++;
+              remap[old_c] = id;
+            }
+            cl_codes[i] = id;
+          }
+          nested_df = 0;
+          for (size_t k = 0; k < K; ++k) {
+            int32_t G = sizes[k];
+            std::vector<int32_t> fe_cl(static_cast<size_t>(G), -1);
+            bool is_nested = true;
+            for (size_t i = 0; i < na; ++i) {
+              int32_t g = codes[k][i];
+              int32_t c = cl_codes[i];
+              if (fe_cl[g] < 0) fe_cl[g] = c;
+              else if (fe_cl[g] != c) { is_nested = false; break; }
+            }
+            if (is_nested && G > 1) nested_df += (G - 1);
+          }
+        }
+        dev_old = eval_deviance_and_weights(W_irls, z_resid);
+        rel_change = 1.0;
+        sep_rounds++;
+        continue;
+      }
+    }
 
     if (rel_change < tol && max_db < tol * 10.0) {
       // Re-evaluate X_tilde and Fisher information A = X_tilde^T W_irls X_tilde at the final converged W_irls

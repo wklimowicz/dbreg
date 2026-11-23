@@ -579,6 +579,7 @@ execute_dbglm_sql_moments = function(inputs, xvars_sql, xvar_names) {
   tol = inputs[["tol"]]
   max_iter = inputs[["max_iter"]]
   vcov_type_req = inputs[["vcov_type_req"]]
+  cluster_var = if (identical(vcov_type_req, "cluster")) inputs[["cluster_var"]] else NULL
   ssc_parsed = inputs[["ssc_parsed"]]
 
   cast_dbl = function(x) sql_cast_double(x, conn)
@@ -587,7 +588,8 @@ execute_dbglm_sql_moments = function(inputs, xvars_sql, xvar_names) {
     paste0(cast_dbl(yvar), " AS __y"),
     sprintf("%s AS %s", vapply(xvars_sql, cast_dbl, character(1)), x_cols),
     if (!is.null(weights)) paste0(cast_dbl(weights), " AS __w") else "1.0 AS __w",
-    if (!is.null(offset)) paste0(cast_dbl(offset), " AS __off") else "0.0 AS __off"
+    if (!is.null(offset)) paste0(cast_dbl(offset), " AS __off") else "0.0 AS __off",
+    if (!is.null(cluster_var)) paste0(cluster_var, " AS __cl")
   )
   base_cte = paste0("WITH base AS (\n  SELECT ", paste(base_cols, collapse = ", "), " ", from_statement, "\n)")
 
@@ -736,16 +738,95 @@ execute_dbglm_sql_moments = function(inputs, xvars_sql, xvar_names) {
   p_kept = length(kept_names)
   df_res = max(n_total - p_kept, 1)
 
+  # Compute HC1 or Cluster score meat matrix in 1 SQL pass at the converged beta
+  meat_mat = NULL
+  n_clusters = 0L
+  if (vcov_type_req %in% c("hc1", "cluster")) {
+    kept_pos = match(kept_names, all_x_names)
+    kept_x_sql = all_x_sql[kept_pos]
+    lin_terms_f = sprintf("(%.17e * %s)", beta, all_x_sql)
+    eta_sql_f = paste0("(__off + ", paste(lin_terms_f, collapse = " + "), ")")
+    if (family_code == 1L) {
+      eta_c_f = paste0("LEAST(GREATEST(", eta_sql_f, ", -35.0), 35.0)")
+      mu_f = "EXP(__eta)"
+      s_f = "(__w * (__y - __mu))"
+    } else if (family_code == 2L) {
+      eta_c_f = paste0("LEAST(GREATEST(", eta_sql_f, ", -30.0), 30.0)")
+      mu_f = "(1.0 / (1.0 + EXP(-__eta)))"
+      s_f = "(__w * (__y - __mu))"
+    } else if (family_code == 4L) {
+      eta_c_f = paste0("LEAST(GREATEST(", eta_sql_f, ", -8.0), 8.0)")
+      z_abs_f = "(ABS(__eta) * 0.70710678118654752440)"
+      t_as_f = paste0("(1.0 / (1.0 + 0.3275911 * ", z_abs_f, "))")
+      erfc_f = paste0(
+        "(", t_as_f, " * (0.254829592 + ", t_as_f, " * (-0.284496736 + ", t_as_f,
+        " * (1.421413741 + ", t_as_f, " * (-1.453152027 + ", t_as_f, " * 1.061405429)))) * EXP(-", z_abs_f, " * ", z_abs_f, "))"
+      )
+      phi_f = paste0("(CASE WHEN __eta >= 0.0 THEN 1.0 - 0.5 * ", erfc_f, " ELSE 0.5 * ", erfc_f, " END)")
+      mu_f = paste0("LEAST(GREATEST(", phi_f, ", 1e-15), 1.0 - 1e-15)")
+      dmu_f = "GREATEST(0.39894228040143267794 * EXP(-0.5 * __eta * __eta), 1e-15)"
+      s_f = paste0("(__w * (", dmu_f, ") * (__y - __mu) / GREATEST(__mu * (1.0 - __mu), 1e-15))")
+    } else if (family_code == 5L) {
+      eta_c_f = paste0("LEAST(GREATEST(", eta_sql_f, ", -30.0), 3.5)")
+      mu_f = "LEAST(GREATEST(1.0 - EXP(-EXP(__eta)), 1e-15), 1.0 - 1e-15)"
+      dmu_f = "GREATEST((1.0 - __mu) * EXP(__eta), 1e-15)"
+      s_f = paste0("(__w * (", dmu_f, ") * (__y - __mu) / GREATEST(__mu * (1.0 - __mu), 1e-15))")
+    } else {
+      eta_c_f = eta_sql_f
+      mu_f = "__eta"
+      s_f = "(__w * (__y - __mu))"
+    }
+    cl_sel = if (!is.null(cluster_var)) ", __cl" else ""
+    work_prefix = paste0(
+      base_cte, ",\nwork_eta AS (\n  SELECT ", paste(x_cols, collapse = ", "),
+      ", __y, __w", cl_sel, ", ", eta_c_f, " AS __eta FROM base\n),\n",
+      "work0 AS (\n  SELECT *, ", mu_f, " AS __mu FROM work_eta\n),\n",
+      "work AS (\n  SELECT *, ", s_f, " AS __s FROM work0\n)"
+    )
+    if (vcov_type_req == "hc1") {
+      m_terms = character()
+      for (i in seq_len(p_kept)) {
+        for (j in seq_len(i)) {
+          m_terms = c(m_terms, sprintf("SUM((__s * %s) * (__s * %s)) AS m_%d_%d", kept_x_sql[i], kept_x_sql[j], i, j))
+        }
+      }
+      meat_sql = paste0(work_prefix, "\nSELECT ", paste(m_terms, collapse = ", "), " FROM work")
+      mdf = dbGetQuery(conn, meat_sql)
+    } else {
+      sc_terms = vapply(seq_len(p_kept), function(i) sprintf("SUM(__s * %s) AS sc_%d", kept_x_sql[i], i), character(1))
+      m_terms = c("CAST(COUNT(*) AS BIGINT) AS __ncl")
+      for (i in seq_len(p_kept)) {
+        for (j in seq_len(i)) {
+          m_terms = c(m_terms, sprintf("SUM(sc_%d * sc_%d) AS m_%d_%d", i, j, i, j))
+        }
+      }
+      meat_sql = paste0(
+        work_prefix, ",\ncl_scores AS (\n  SELECT __cl, ", paste(sc_terms, collapse = ", "),
+        " FROM work GROUP BY __cl\n)\nSELECT ", paste(m_terms, collapse = ", "), " FROM cl_scores"
+      )
+      mdf = dbGetQuery(conn, meat_sql)
+      n_clusters = as.integer(mdf[["__ncl"]])
+    }
+    meat_mat = matrix(0.0, p_kept, p_kept, dimnames = list(kept_names, kept_names))
+    for (i in seq_len(p_kept)) {
+      for (j in seq_len(i)) {
+        val = as.numeric(mdf[[sprintf("m_%d_%d", i, j)]])
+        meat_mat[i, j] = val
+        meat_mat[j, i] = val
+      }
+    }
+  }
+
   vcov_mat = compute_glm_vcov(
-    vcov_type = "iid",
+    vcov_type = vcov_type_req,
     bread = XtWX_inv,
-    meat = NULL,
+    meat = meat_mat,
     family_code = family_code,
     deviance = dev_old,
     df_res = df_res,
     n_total = n_total,
     n_params = p_kept,
-    n_clusters = 0L,
+    n_clusters = n_clusters,
     ssc_parsed = ssc_parsed
   )
   coeftable = gen_coeftable_glm(betahat, vcov_mat, df_res, family_code)

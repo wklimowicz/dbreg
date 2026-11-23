@@ -149,4 +149,58 @@ expect_silent(gl <- glance(fit_db_pois))
 expect_equal(nrow(gl), 1L)
 expect_true(all(c("deviance", "null.deviance", "logLik", "AIC", "BIC", "nobs", "converged") %in% names(gl)))
 
+# 10. moments strategy with HC1 and Cluster SEs across logit, probit, cloglog, poisson
+df_bin$cl <- rep(1:30, length.out = nrow(df_bin))
+for (lnk in c("logit", "probit", "cloglog")) {
+  fam <- binomial(link = lnk)
+  fx_hc1 <- feglm(y ~ x1 + x2, data = df_bin, family = fam, vcov = "hetero")
+  db_hc1 <- dbglm(y ~ x1 + x2, data = df_bin, family = fam, strategy = "moments", vcov = "hc1")
+  expect_equal(as.numeric(coef(db_hc1)), as.numeric(coef(fx_hc1)), tolerance = 1e-6)
+  expect_equal(as.numeric(sqrt(diag(vcov(db_hc1)))), as.numeric(se(fx_hc1)), tolerance = 1e-4)
+
+  fx_cl <- feglm(y ~ x1 + x2, data = df_bin, family = fam, vcov = ~cl)
+  db_cl <- dbglm(y ~ x1 + x2, data = df_bin, family = fam, strategy = "moments", vcov = ~cl)
+  expect_equal(as.numeric(sqrt(diag(vcov(db_cl)))), as.numeric(se(fx_cl)), tolerance = 1e-4)
+}
+
+# 11. 2-FE Binomial HC1 & Cluster SEs
+for (lnk in c("logit", "probit", "cloglog")) {
+  fam <- binomial(link = lnk)
+  fx_hc1 <- feglm(y ~ x1 + x2 | unit_id + period_id, data = df_bin_fe, family = fam, vcov = "hetero", fixef.rm = "none", glm.tol = 1e-10)
+  db_hc1 <- dbglm(y ~ x1 + x2 | unit_id + period_id, data = df_bin_fe, family = fam, vcov = "hc1", fixef_rm = "none")
+  expect_equal(as.numeric(sqrt(diag(vcov(db_hc1)))), as.numeric(se(fx_hc1)), tolerance = 1e-4)
+
+  fx_cl <- feglm(y ~ x1 + x2 | unit_id + period_id, data = df_bin_fe, family = fam, vcov = ~unit_id, fixef.rm = "none", glm.tol = 1e-10)
+  db_cl <- dbglm(y ~ x1 + x2 | unit_id + period_id, data = df_bin_fe, family = fam, vcov = ~unit_id, fixef_rm = "none")
+  expect_equal(as.numeric(sqrt(diag(vcov(db_cl)))), as.numeric(se(fx_cl)), tolerance = 1e-4)
+}
+
+# 12. Collinearity detection, NA handling, factors/interactions, sql_only & data_only
+df_edge <- df_bin
+df_edge$x_collin <- 2 * df_edge$x1 - df_edge$x2
+df_edge$grp <- factor(rep(c("a", "b", "c"), length.out = nrow(df_edge)))
+df_edge$y[1:5] <- NA
+df_edge$x1[6:10] <- NA
+
+fx_edge <- suppressMessages(feglm(y ~ x1 + x2 + x_collin + grp, data = df_edge, family = binomial("logit")))
+db_edge <- dbglm(y ~ x1 + x2 + x_collin + grp, data = df_edge, family = binomial("logit"), drop_missings = TRUE)
+expect_equal(nobs(db_edge), fx_edge$nobs)
+expect_true("x_collin" %in% db_edge$collin.var)
+expect_equal(as.numeric(coef(db_edge)), as.numeric(coef(fx_edge)), tolerance = 1e-6)
+
+sql_str <- dbglm(y ~ x1 + x2, data = df_bin, family = binomial("logit"), sql_only = TRUE)
+expect_true(is.character(sql_str) && nzchar(sql_str))
+comp_df <- dbglm(y ~ x1 + x2, data = df_bin, family = binomial("logit"), data_only = TRUE)
+expect_true(is.data.frame(comp_df) && nrow(comp_df) < nrow(df_bin))
+
+# 13. Binomial separation trimming (both all-0 and all-1 FE groups)
+df_bsep <- df_bin_fe
+df_bsep$y[df_bsep$unit_id == 1L] <- 0
+df_bsep$y[df_bsep$unit_id == 2L] <- 1
+fx_bsep <- suppressMessages(feglm(y ~ x1 + x2 | unit_id + period_id, data = df_bsep, family = binomial("cloglog"), glm.tol = 1e-10))
+db_bsep <- dbglm(y ~ x1 + x2 | unit_id + period_id, data = df_bsep, family = binomial("cloglog"), fixef_rm = "perfect_fit")
+expect_equal(nobs(db_bsep), fx_bsep$nobs)
+expect_equal(as.numeric(coef(db_bsep)), as.numeric(coef(fx_bsep)), tolerance = 1e-5)
+
+
 

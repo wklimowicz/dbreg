@@ -250,7 +250,7 @@ execute_local_hdfe_cpp = function(inputs, xvars_sql, xvar_names) {
   if (!is.finite(threads) || threads < 1L) threads = 4L
 
   tol = getOption("dbreg.ap_tol", 1e-10)
-  max_iter = as.integer(getOption("dbreg.fe_max_iter", 2000L))
+  max_iter = as.integer(getOption("dbreg.fe_max_iter", 10000L))
   res = tryCatch(
     .Call(
       "dbreg_fe_demean_cpp",

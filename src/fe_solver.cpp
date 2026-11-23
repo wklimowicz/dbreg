@@ -303,26 +303,48 @@ static bool schur_pcg_demean(
     if (sizes[k] > sizes[big_k]) big_k = k;
   }
   std::vector<size_t> rest_k;
+  for (size_t k = 0; k < K; ++k) {
+    if (k != big_k) rest_k.push_back(k);
+  }
+  // Sort remaining FEs by descending cardinality so upper-triangular CSR rows stay sparse
+  std::sort(rest_k.begin(), rest_k.end(), [&](size_t a, size_t b) {
+    return sizes[a] > sizes[b];
+  });
   std::vector<size_t> rest_off;
   size_t G_rest = 0;
-  for (size_t k = 0; k < K; ++k) {
-    if (k != big_k) {
-      rest_k.push_back(k);
-      rest_off.push_back(G_rest);
-      G_rest += static_cast<size_t>(sizes[k]);
-    }
+  for (size_t k : rest_k) {
+    rest_off.push_back(G_rest);
+    G_rest += static_cast<size_t>(sizes[k]);
   }
   size_t G_big = static_cast<size_t>(sizes[big_k]);
   size_t R = rest_k.size();
   const int32_t* c_big = codes[big_k].data();
   const double* ih_big = inv_h[big_k].data();
 
-  // Fast Path: when (R == 1 && G_rest <= 128) or (R >= 2 && G_rest <= 6000),
-  // assemble the explicit G_rest x G_rest Schur complement matrix
-  // S = (D_rest + E_rest) - C^T D_big^{-1} C in ONE pass over n rows,
-  // compress S to sparse CSR (S_p, S_j, S_x), and run PCG on the compact CSR matrix
-  // without scanning the n observations in each PCG iteration!
-  bool use_assembled_csr = (G_rest > 0 && ((R == 1 && G_rest <= 128) || (R >= 2 && G_rest <= 6000)));
+  // Fast Path 1 (dense-to-CSR): small G_rest (R == 1 && G_rest <= 128, or R >= 2 && G_rest <= 6000).
+  // Fast Path 2 (sparse upper-triangular CSR): medium/large G_rest <= 250,000 with sparse unit degrees
+  // (e.g., 10M-row 3-FE worker-firm-period cyclic graphs), avoiding scanning n rows per PCG iteration!
+  bool use_dense_csr = (G_rest > 0 && ((R == 1 && G_rest <= 128) || (R >= 2 && G_rest <= 6000)));
+  bool use_sparse_upper_csr = false;
+  std::vector<int32_t> head;
+  if (!use_dense_csr && G_rest > 6000 && G_rest <= 250000) {
+    head.assign(G_big + 1, 0);
+    for (size_t i = 0; i < n; ++i) head[c_big[i] + 1]++;
+    int64_t est_pairs = 0;
+    for (size_t g = 0; g < G_big; ++g) {
+      int64_t dg = head[g + 1];
+      int64_t t = std::min<int64_t>(dg * static_cast<int64_t>(R), static_cast<int64_t>(G_rest));
+      est_pairs += t * (t + 1) / 2;
+      if (est_pairs > 350000000LL) break;
+    }
+    if (est_pairs <= 350000000LL) {
+      use_sparse_upper_csr = true;
+      for (size_t g = 0; g < G_big; ++g) head[g + 1] += head[g];
+    } else {
+      head.clear();
+    }
+  }
+  bool use_assembled_csr = use_dense_csr || use_sparse_upper_csr;
   std::vector<int32_t> S_p;
   std::vector<int32_t> S_j;
   std::vector<double> S_x;
@@ -331,7 +353,7 @@ static bool schur_pcg_demean(
     std::copy(inv_h[rest_k[r]].begin(), inv_h[rest_k[r]].end(), inv_d_rest.begin() + rest_off[r]);
   }
 
-  if (use_assembled_csr) {
+  if (use_dense_csr) {
     std::vector<double> S_dense(G_rest * G_rest, 0.0);
     // 1. Diagonal block D_rest
     for (size_t r = 0; r < R; ++r) {
@@ -434,6 +456,104 @@ static bool schur_pcg_demean(
       }
       S_p[u + 1] = static_cast<int32_t>(S_j.size());
     }
+  } else if (use_sparse_upper_csr) {
+    // Sparse upper-triangular assembly of S = (D_rest + E_rest) - C^T D_big^{-1} C
+    auto compact_row = [](std::vector<std::pair<int32_t, double>>& row) {
+      if (row.size() <= 1) return;
+      std::sort(row.begin(), row.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+      size_t out = 0;
+      for (size_t i = 0; i < row.size(); ++i) {
+        if (out > 0 && row[out - 1].first == row[i].first) {
+          row[out - 1].second += row[i].second;
+        } else {
+          row[out++] = row[i];
+        }
+      }
+      row.resize(out);
+    };
+
+    std::vector<std::vector<std::pair<int32_t, double>>> rows(G_rest);
+    // 1. Diagonal block D_rest
+    for (size_t r = 0; r < R; ++r) {
+      size_t off = rest_off[r];
+      int32_t Gr = sizes[rest_k[r]];
+      const double* hr = h[rest_k[r]].data();
+      for (int32_t g = 0; g < Gr; ++g) {
+        int32_t u = static_cast<int32_t>(off + static_cast<size_t>(g));
+        rows[u].push_back({u, hr[g]});
+      }
+    }
+    // 2. Off-diagonal block E_rest (upper triangle u < v)
+    if (R >= 2) {
+      for (size_t i = 0; i < n; ++i) {
+        double wi = w ? w[i] : 1.0;
+        for (size_t r1 = 0; r1 < R; ++r1) {
+          int32_t u1 = static_cast<int32_t>(rest_off[r1]) + codes[rest_k[r1]][i];
+          for (size_t r2 = r1 + 1; r2 < R; ++r2) {
+            int32_t u2 = static_cast<int32_t>(rest_off[r2]) + codes[rest_k[r2]][i];
+            int32_t lo = (u1 < u2) ? u1 : u2;
+            int32_t hi = (u1 < u2) ? u2 : u1;
+            auto& rl = rows[lo];
+            rl.push_back({hi, wi});
+            if (rl.size() >= 1024) compact_row(rl);
+          }
+        }
+      }
+    }
+    // 3. Counting-sort observations by c_big[i] and accumulate -C^T D_big^{-1} C (upper triangle)
+    std::vector<int32_t> cursor = head;
+    std::vector<int32_t> obs_by_big(n);
+    for (size_t i = 0; i < n; ++i) {
+      obs_by_big[cursor[c_big[i]]++] = static_cast<int32_t>(i);
+    }
+    std::vector<double> acc(G_rest, 0.0);
+    std::vector<int32_t> touched;
+    touched.reserve(64);
+    for (size_t g = 0; g < G_big; ++g) {
+      int32_t start = head[g];
+      int32_t end = head[g + 1];
+      double ih = ih_big[g];
+      if (end <= start || ih <= 0.0) continue;
+      touched.clear();
+      for (int32_t a = start; a < end; ++a) {
+        int32_t ia = obs_by_big[a];
+        double wa = w ? w[ia] : 1.0;
+        for (size_t r = 0; r < R; ++r) {
+          int32_t u = static_cast<int32_t>(rest_off[r]) + codes[rest_k[r]][ia];
+          if (acc[u] == 0.0) touched.push_back(u);
+          acc[u] += wa;
+        }
+      }
+      std::sort(touched.begin(), touched.end());
+      size_t nt = touched.size();
+      for (size_t a = 0; a < nt; ++a) {
+        int32_t ua = touched[a];
+        double va = acc[ua] * ih;
+        auto& ra = rows[ua];
+        for (size_t b = a; b < nt; ++b) {
+          int32_t ub = touched[b];
+          ra.push_back({ub, -va * acc[ub]});
+        }
+        if (ra.size() >= 1024) compact_row(ra);
+      }
+      for (size_t a = 0; a < nt; ++a) acc[touched[a]] = 0.0;
+    }
+    // 4. Final compact into upper-triangular CSR and update exact Schur diagonal preconditioner
+    S_p.assign(G_rest + 1, 0);
+    for (size_t u = 0; u < G_rest; ++u) {
+      compact_row(rows[u]);
+      for (const auto& kv : rows[u]) {
+        if (kv.first == static_cast<int32_t>(u)) {
+          if (kv.second > 1e-12) inv_d_rest[u] = 1.0 / kv.second;
+        }
+        if (std::abs(kv.second) > 1e-14) {
+          S_j.push_back(kv.first);
+          S_x.push_back(kv.second);
+        }
+      }
+      S_p[u + 1] = static_cast<int32_t>(S_j.size());
+      std::vector<std::pair<int32_t, double>>().swap(rows[u]);
+    }
   }
 
   double target_sq = tol * tol;
@@ -504,13 +624,27 @@ static bool schur_pcg_demean(
 
       std::fill(Ap_vec.begin(), Ap_vec.end(), 0.0);
 
-      if (use_assembled_csr) {
+      if (use_dense_csr) {
         for (size_t u = 0; u < G_rest; ++u) {
           double s = 0.0;
           for (int32_t idx = S_p[u]; idx < S_p[u + 1]; ++idx) {
             s += S_x[idx] * p_vec[S_j[idx]];
           }
           Ap_vec[u] = s;
+        }
+      } else if (use_sparse_upper_csr) {
+        for (size_t u = 0; u < G_rest; ++u) {
+          double pu = p_vec[u];
+          double su = 0.0;
+          for (int32_t idx = S_p[u]; idx < S_p[u + 1]; ++idx) {
+            int32_t v = S_j[idx];
+            double val = S_x[idx];
+            su += val * p_vec[v];
+            if (v != static_cast<int32_t>(u)) {
+              Ap_vec[v] += val * pu;
+            }
+          }
+          Ap_vec[u] += su;
         }
       } else if (R == 1) {
         std::fill(v_big.begin(), v_big.end(), 0.0);

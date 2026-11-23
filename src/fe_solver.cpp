@@ -321,10 +321,11 @@ static bool schur_pcg_demean(
   const int32_t* c_big = codes[big_k].data();
   const double* ih_big = inv_h[big_k].data();
 
-  // Fast Path 1 (dense-to-CSR): small G_rest (R == 1 && G_rest <= 128, or R >= 2 && G_rest <= 6000).
-  // Fast Path 2 (sparse upper-triangular CSR): medium/large G_rest <= 250,000 with sparse unit degrees
+  // Fast Path 1 (dense-to-CSR): G_rest <= 6000 (covers both 2-FE like gravity-ppml G_rest=1000
+  // and K>=3 FE models).
+  // Fast Path 2 (sparse upper-triangular CSR): 6000 < G_rest <= 250,000 with sparse unit degrees
   // (e.g., 10M-row 3-FE worker-firm-period cyclic graphs), avoiding scanning n rows per PCG iteration!
-  bool use_dense_csr = (G_rest > 0 && ((R == 1 && G_rest <= 128) || (R >= 2 && G_rest <= 6000)));
+  bool use_dense_csr = (G_rest > 0 && G_rest <= 6000);
   bool use_sparse_upper_csr = false;
   std::vector<int32_t> head;
   if (!use_dense_csr && G_rest > 6000 && G_rest <= 250000) {
@@ -389,56 +390,128 @@ static bool schur_pcg_demean(
       obs_by_big[cursor[c_big[i]]++] = static_cast<int32_t>(i);
     }
 
-    std::vector<double> acc(G_rest, 0.0);
-    std::vector<int32_t> touched;
-    touched.reserve(std::min<size_t>(G_rest, 256));
+    int n_thr = (threads > 1 && G_rest <= 2048 && G_big >= 16 && n >= 100000) ? std::min(threads, 4) : 1;
+    if (n_thr > 1) {
+      std::vector<std::vector<double>> S_local(static_cast<size_t>(n_thr), std::vector<double>(G_rest * G_rest, 0.0));
+#ifdef _OPENMP
+#pragma omp parallel num_threads(n_thr)
+#endif
+      {
+        int tid = 0;
+#ifdef _OPENMP
+        tid = omp_get_thread_num();
+#endif
+        double* Sl = S_local[static_cast<size_t>(tid)].data();
+        std::vector<double> acc(G_rest, 0.0);
+        std::vector<int32_t> touched;
+        touched.reserve(std::min<size_t>(G_rest, 256));
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 16)
+#endif
+        for (size_t g = 0; g < G_big; ++g) {
+          int32_t start = head[g];
+          int32_t end = head[g + 1];
+          int32_t dg = end - start;
+          double ih = ih_big[g];
+          if (dg <= 0 || ih <= 0.0) continue;
+          if (R == 1 && dg <= 16) {
+            const int32_t* c0 = codes[rest_k[0]].data();
+            for (int32_t a = start; a < end; ++a) {
+              int32_t ia = obs_by_big[a];
+              size_t ua = static_cast<size_t>(c0[ia]);
+              double wa = (w ? w[ia] : 1.0) * ih;
+              for (int32_t b = start; b <= a; ++b) {
+                int32_t ib = obs_by_big[b];
+                size_t ub = static_cast<size_t>(c0[ib]);
+                double wb = w ? w[ib] : 1.0;
+                double prod = wa * wb;
+                Sl[ua * G_rest + ub] -= prod;
+                if (a != b) Sl[ub * G_rest + ua] -= prod;
+              }
+            }
+          } else {
+            touched.clear();
+            for (int32_t a = start; a < end; ++a) {
+              int32_t ia = obs_by_big[a];
+              double wa = w ? w[ia] : 1.0;
+              for (size_t r = 0; r < R; ++r) {
+                int32_t u = static_cast<int32_t>(rest_off[r]) + codes[rest_k[r]][ia];
+                if (acc[u] == 0.0) touched.push_back(u);
+                acc[u] += wa;
+              }
+            }
+            size_t nt = touched.size();
+            for (size_t a = 0; a < nt; ++a) {
+              int32_t ua = touched[a];
+              double va = acc[ua] * ih;
+              double* row_ua = Sl + static_cast<size_t>(ua) * G_rest;
+              for (size_t b = 0; b <= a; ++b) {
+                int32_t ub = touched[b];
+                double prod = va * acc[ub];
+                row_ua[ub] -= prod;
+                if (a != b) Sl[static_cast<size_t>(ub) * G_rest + static_cast<size_t>(ua)] -= prod;
+              }
+            }
+            for (size_t a = 0; a < nt; ++a) acc[touched[a]] = 0.0;
+          }
+        }
+      }
+      for (int t = 0; t < n_thr; ++t) {
+        const double* Sl = S_local[static_cast<size_t>(t)].data();
+        for (size_t k = 0; k < G_rest * G_rest; ++k) S_dense[k] += Sl[k];
+      }
+    } else {
+      std::vector<double> acc(G_rest, 0.0);
+      std::vector<int32_t> touched;
+      touched.reserve(std::min<size_t>(G_rest, 256));
 
-    for (size_t g = 0; g < G_big; ++g) {
-      int32_t start = head[g];
-      int32_t end = head[g + 1];
-      int32_t dg = end - start;
-      double ih = ih_big[g];
-      if (dg <= 0 || ih <= 0.0) continue;
+      for (size_t g = 0; g < G_big; ++g) {
+        int32_t start = head[g];
+        int32_t end = head[g + 1];
+        int32_t dg = end - start;
+        double ih = ih_big[g];
+        if (dg <= 0 || ih <= 0.0) continue;
 
-      if (R == 1 && dg <= 16) {
-        const int32_t* c0 = codes[rest_k[0]].data();
-        for (int32_t a = start; a < end; ++a) {
-          int32_t ia = obs_by_big[a];
-          size_t ua = static_cast<size_t>(c0[ia]);
-          double wa = (w ? w[ia] : 1.0) * ih;
-          for (int32_t b = start; b <= a; ++b) {
-            int32_t ib = obs_by_big[b];
-            size_t ub = static_cast<size_t>(c0[ib]);
-            double wb = w ? w[ib] : 1.0;
-            double prod = wa * wb;
-            S_dense[ua * G_rest + ub] -= prod;
-            if (a != b) S_dense[ub * G_rest + ua] -= prod;
+        if (R == 1 && dg <= 16) {
+          const int32_t* c0 = codes[rest_k[0]].data();
+          for (int32_t a = start; a < end; ++a) {
+            int32_t ia = obs_by_big[a];
+            size_t ua = static_cast<size_t>(c0[ia]);
+            double wa = (w ? w[ia] : 1.0) * ih;
+            for (int32_t b = start; b <= a; ++b) {
+              int32_t ib = obs_by_big[b];
+              size_t ub = static_cast<size_t>(c0[ib]);
+              double wb = w ? w[ib] : 1.0;
+              double prod = wa * wb;
+              S_dense[ua * G_rest + ub] -= prod;
+              if (a != b) S_dense[ub * G_rest + ua] -= prod;
+            }
           }
-        }
-      } else {
-        touched.clear();
-        for (int32_t a = start; a < end; ++a) {
-          int32_t ia = obs_by_big[a];
-          double wa = w ? w[ia] : 1.0;
-          for (size_t r = 0; r < R; ++r) {
-            int32_t u = static_cast<int32_t>(rest_off[r]) + codes[rest_k[r]][ia];
-            if (acc[u] == 0.0) touched.push_back(u);
-            acc[u] += wa;
+        } else {
+          touched.clear();
+          for (int32_t a = start; a < end; ++a) {
+            int32_t ia = obs_by_big[a];
+            double wa = w ? w[ia] : 1.0;
+            for (size_t r = 0; r < R; ++r) {
+              int32_t u = static_cast<int32_t>(rest_off[r]) + codes[rest_k[r]][ia];
+              if (acc[u] == 0.0) touched.push_back(u);
+              acc[u] += wa;
+            }
           }
-        }
-        size_t nt = touched.size();
-        for (size_t a = 0; a < nt; ++a) {
-          int32_t ua = touched[a];
-          double va = acc[ua] * ih;
-          double* row_ua = S_dense.data() + static_cast<size_t>(ua) * G_rest;
-          for (size_t b = 0; b <= a; ++b) {
-            int32_t ub = touched[b];
-            double prod = va * acc[ub];
-            row_ua[ub] -= prod;
-            if (a != b) S_dense[static_cast<size_t>(ub) * G_rest + static_cast<size_t>(ua)] -= prod;
+          size_t nt = touched.size();
+          for (size_t a = 0; a < nt; ++a) {
+            int32_t ua = touched[a];
+            double va = acc[ua] * ih;
+            double* row_ua = S_dense.data() + static_cast<size_t>(ua) * G_rest;
+            for (size_t b = 0; b <= a; ++b) {
+              int32_t ub = touched[b];
+              double prod = va * acc[ub];
+              row_ua[ub] -= prod;
+              if (a != b) S_dense[static_cast<size_t>(ub) * G_rest + static_cast<size_t>(ua)] -= prod;
+            }
           }
+          for (size_t a = 0; a < nt; ++a) acc[touched[a]] = 0.0;
         }
-        for (size_t a = 0; a < nt; ++a) acc[touched[a]] = 0.0;
       }
     }
 

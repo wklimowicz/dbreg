@@ -936,6 +936,39 @@ choose_strategy = function(inputs) {
     if (!length(key_cols)) {
       return(1)
     }
+    backend = detect_backend(conn)[["name"]]
+
+    # Fast 4096-row prefix probe for large tables (when !verbose):
+    # avoids full-table COUNT(*) + SELECT DISTINCT scans on both highly compressible
+    # tables (pooled-ols, repeated-cells, TPC-H) and non-compressible tables (nyc-taxi).
+    sample_df = inputs[["sample_df"]]
+    if (!verbose && !is.null(sample_df) && nrow(sample_df) >= 256L) {
+      cols_expr = paste(key_cols, collapse = ", ")
+      prefix_inner = sql_limit(glue("SELECT {cols_expr} {from_statement}"), 4096L, backend)
+      prefix_sql = glue(
+        "SELECT CAST(COUNT(*) AS BIGINT) AS n_pre, ",
+        "(SELECT CAST(COUNT(*) AS BIGINT) FROM (SELECT DISTINCT {cols_expr} FROM ({prefix_inner}) p1) d1) AS g_pre ",
+        "FROM ({prefix_inner}) p0"
+      )
+      pre = tryCatch(dbGetQuery(conn, prefix_sql), error = function(e) NULL)
+      if (!is.null(pre) && nrow(pre) == 1L) {
+        n_pre = as.numeric(pre[["n_pre"]])
+        g_pre = as.numeric(pre[["g_pre"]])
+        if (is.finite(n_pre) && is.finite(g_pre) && n_pre >= 4096) {
+          pre_ratio = g_pre / n_pre
+          if (pre_ratio >= max(compress_ratio, 0.85)) {
+            comp_rat = pre_ratio
+            attr(comp_rat, "comp_size") = compress_nmax + 1
+            return(comp_rat)
+          }
+          if (pre_ratio <= min(compress_ratio * 0.5, 0.25)) {
+            comp_rat = pre_ratio
+            attr(comp_rat, "comp_size") = g_pre
+            return(comp_rat)
+          }
+        }
+      }
+    }
 
     # Total rows (safe: COUNT(*) is supported pretty much everywhere)
     total_sql = glue(
@@ -944,7 +977,6 @@ choose_strategy = function(inputs) {
     total_n = as.numeric(dbGetQuery(conn, total_sql)[["n"]])
     inputs[["n_total_est"]] = total_n
     cap = floor(min(compress_nmax, compress_ratio * max(total_n, 1)))
-    backend = detect_backend(conn)[["name"]]
 
     # Helper to count distinct tuples (works for single or multi-column)
     count_distinct_tuples = function(cols, limit_cap = NULL) {

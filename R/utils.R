@@ -955,16 +955,17 @@ create_temp_table_as = function(conn, table_name, select_sql, backend) {
     sql = paste0(sql, ") AS __subq")
     dbExecute(conn, sql)
   } else if (backend == "spark") {
-    # Spark/Databricks: CREATE OR REPLACE TEMPORARY VIEW works on all Spark SQL
-    # versions (and CACHE TABLE materializes it in memory when needed); fall back
-    # to TEMPORARY TABLE if VIEW is not supported.
-    view_sql = glue("CREATE OR REPLACE TEMPORARY VIEW {table_name} AS {select_sql}")
-    tryCatch({
-      dbExecute(conn, view_sql)
-      tryCatch(dbExecute(conn, glue("CACHE TABLE {table_name}")), error = function(e) NULL)
-    }, error = function(e) {
-      dbExecute(conn, glue("CREATE OR REPLACE TEMPORARY TABLE {table_name} AS {select_sql}"))
-    })
+    # Databricks Serverless supports materialized TEMPORARY TABLE natively (and
+    # does NOT support CACHE TABLE); Local Apache Spark 4.x requires TEMPORARY
+    # VIEW + CACHE TABLE. Try materialized TEMPORARY TABLE first, then fall back
+    # to cached TEMPORARY VIEW so neither backend stacks unmaterialized views.
+    tryCatch(
+      dbExecute(conn, glue("CREATE OR REPLACE TEMPORARY TABLE {table_name} AS {select_sql}")),
+      error = function(e) {
+        dbExecute(conn, glue("CREATE OR REPLACE TEMPORARY VIEW {table_name} AS {select_sql}"))
+        tryCatch(dbExecute(conn, glue("CACHE TABLE {table_name}")), error = function(e2) NULL)
+      }
+    )
   } else {
     # Standard SQL: CREATE TEMPORARY TABLE name AS SELECT ...
     sql = glue("CREATE TEMPORARY TABLE {table_name} AS {select_sql}")

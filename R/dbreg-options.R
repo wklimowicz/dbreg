@@ -13,7 +13,14 @@
 #' `"demean"` strategy can't demean analytically, e.g. for unbalanced or
 #' weighted two-way FE, or three or more FE. Used by [dbreg()] and [dbivreg()].
 #'
-#' - `dbreg.ap_max_iter`: Maximum number of AP cycles. Default `100`.
+#' - `dbreg.ap_max_iter`: Maximum number of AP cycles. Default `1000`.
+#' - `dbreg.local_solver`: Logical; enable local C++17 / OpenMP HDFE solver on
+#'   DuckDB connections. Default `TRUE`.
+#' - `dbreg.local_solver_max_bytes`: Maximum estimated scan bytes for the local
+#'   C++ HDFE solver before falling back to SQL AP. Default `2.5e9`.
+#' - `dbreg.threads`: Number of OpenMP threads for the local C++ solver. Default `4L`.
+#' - `dbreg.fe_max_iter`: Maximum PCG / MAP iterations for the local C++ HDFE
+#'   solver. Default `10000L`.
 #' - `dbreg.ap_tol`: Convergence tolerance, i.e. the largest absolute
 #'   (weighted) group mean left in any demeaned variable. Default `1e-10`. On
 #'   large datasets, AP can stall around `1e-8` because of floating-point

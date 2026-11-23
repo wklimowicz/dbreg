@@ -234,10 +234,11 @@ execute_local_hdfe_cpp = function(inputs, xvars_sql, xvar_names) {
   all_sql = c(yvar, xvars_sql)
   yx_cols = paste0("__v", seq_along(all_vars))
   fe_cols = paste0("__fe", seq_along(fe))
+  cast_dbl = function(x) sql_cast_double(x, conn)
   sel = c(
-    paste0("CAST(", all_sql, " AS DOUBLE) AS ", yx_cols),
+    sprintf("%s AS %s", vapply(all_sql, cast_dbl, character(1)), yx_cols),
     paste0(fe, " AS ", fe_cols),
-    if (!is.null(weights)) paste0("CAST(", weights, " AS DOUBLE) AS __w"),
+    if (!is.null(weights)) paste0(cast_dbl(weights), " AS __w"),
     if (!is.null(cluster_var)) paste0(cluster_var, " AS __cl")
   )
   sql = paste0("SELECT ", paste(sel, collapse = ", "), " ", from_statement)

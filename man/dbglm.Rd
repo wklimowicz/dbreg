@@ -66,8 +66,10 @@ note the use of single quotes.
 Ignored if either \code{table} or \code{data} is provided.
 }}
 
-\item{family}{A [stats::family] object (`poisson()`, `binomial()`, `gaussian()`),
-family function, or character string (`"poisson"`, `"binomial"`, `"logit"`, `"gaussian"`).}
+\item{family}{A [stats::family] object (`poisson()`, `binomial()`,
+`binomial("probit")`, `binomial("cloglog")`, `gaussian()`),
+family function, or character string (`"poisson"`, `"binomial"`, `"logit"`,
+`"probit"`, `"cloglog"`, `"gaussian"`).}
 
 \item{weights}{Character string specifying the column name to use as weights,
 or NULL (default) for unweighted regression. Weights must be non-negative;
@@ -100,9 +102,9 @@ This distinction only matters for small samples. For large datasets
 (\code{dbreg}'s target use case), the difference is negligible and hence we
 default to the simple \code{"full"} option.}
 
-\item{fixef_rm}{Fixed-effect separation/singleton policy: `"none"` (default),
+\item{fixef_rm}{Fixed-effect separation policy: `"none"` (default) or
 `"perfect_fit"` (drops separated FE groups with zero outcome sum in Poisson
-or all-0/all-1 outcome in Binomial), `"singletons"`, or `"both"`.}
+or all-0/all-1 outcome in Binomial, plus iteratively separated observations).}
 
 \item{strategy}{Execution strategy: `"auto"` (default), `"compress"`
 (1-query SQL sufficient-statistic cell grouping + C++ HDFE-IRLS), `"demean"`

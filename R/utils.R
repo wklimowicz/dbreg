@@ -563,7 +563,7 @@ restore_result_names = function(result, inputs) {
   for (f in c("xvars", "collin.var", "coef_names", "endogenous", "instruments")) {
     if (!is.null(result[[f]])) result[[f]] = restore_names(result[[f]], coef_map)
   }
-  for (f in c("yvar", "fe", "weights")) {
+  for (f in c("yvar", "fe", "weights", "offset")) {
     if (!is.null(result[[f]])) result[[f]] = restore_names(result[[f]], map)
   }
   if (!is.null(result[["n_fe_levels"]]) && !is.null(names(result[["n_fe_levels"]]))) {
@@ -901,6 +901,12 @@ sql_sample = function(select_clause, table_name, where_clause, n, backend) {
   }
 }
 
+.dbreg_spark_temp_caps = new.env(parent = emptyenv())
+
+spark_conn_cap_key = function(conn) {
+  tryCatch(format(conn@ptr), error = function(e) paste(class(conn), collapse = ":"))
+}
+
 #' Apply row limit to a SQL query (backend-specific)
 #' 
 #' SQL Server uses TOP after SELECT, others use LIMIT at end.
@@ -912,8 +918,12 @@ sql_sample = function(select_clause, table_name, where_clause, n, backend) {
 #' @keywords internal
 sql_limit = function(query, n, backend) {
   if (backend == "sqlserver") {
-    # SQL Server uses TOP n after SELECT
-    sub("^SELECT", paste("SELECT TOP", n), query, ignore.case = TRUE)
+    # SQL Server uses TOP n after SELECT; CTE queries starting with WITH must be wrapped
+    if (grepl("^\\s*SELECT\\b", query, ignore.case = TRUE)) {
+      sub("^(\\s*)SELECT\\b", paste0("\\1SELECT TOP ", n), query, ignore.case = TRUE)
+    } else {
+      paste0("SELECT TOP ", n, " * FROM (", query, ") _dbreg_lim")
+    }
   } else {
     # Others use LIMIT at the end
     paste(query, "LIMIT", n)
@@ -954,22 +964,36 @@ create_temp_table_as = function(conn, table_name, select_sql, backend) {
                select_sql, ignore.case = TRUE)
     sql = paste0(sql, ") AS __subq")
     dbExecute(conn, sql)
+    return(invisible(TRUE))
   } else if (backend == "spark") {
     # Databricks Serverless supports materialized TEMPORARY TABLE natively (and
     # does NOT support CACHE TABLE); Local Apache Spark 4.x requires TEMPORARY
-    # VIEW + CACHE TABLE. Try materialized TEMPORARY TABLE first, then fall back
-    # to cached TEMPORARY VIEW so neither backend stacks unmaterialized views.
-    tryCatch(
-      dbExecute(conn, glue("CREATE OR REPLACE TEMPORARY TABLE {table_name} AS {select_sql}")),
-      error = function(e) {
-        dbExecute(conn, glue("CREATE OR REPLACE TEMPORARY VIEW {table_name} AS {select_sql}"))
-        tryCatch(dbExecute(conn, glue("CACHE TABLE {table_name}")), error = function(e2) NULL)
+    # VIEW + CACHE TABLE. Cache the per-connection capability to avoid a
+    # guaranteed parse-error round-trip on every Local Spark call.
+    cap_key = spark_conn_cap_key(conn)
+    supports_temp_table = .dbreg_spark_temp_caps[[cap_key]]
+    if (!identical(supports_temp_table, FALSE)) {
+      ok = tryCatch({
+        dbExecute(conn, glue("CREATE OR REPLACE TEMPORARY TABLE {table_name} AS {select_sql}"))
+        TRUE
+      }, error = function(e) FALSE)
+      if (ok) {
+        .dbreg_spark_temp_caps[[cap_key]] = TRUE
+        return(invisible(TRUE))
       }
-    )
+      .dbreg_spark_temp_caps[[cap_key]] = FALSE
+    }
+    dbExecute(conn, glue("CREATE OR REPLACE TEMPORARY VIEW {table_name} AS {select_sql}"))
+    cached = tryCatch({
+      dbExecute(conn, glue("CACHE TABLE {table_name}"))
+      TRUE
+    }, error = function(e2) FALSE)
+    return(invisible(cached))
   } else {
     # Standard SQL: CREATE TEMPORARY TABLE name AS SELECT ...
     sql = glue("CREATE TEMPORARY TABLE {table_name} AS {select_sql}")
     dbExecute(conn, sql)
+    return(invisible(TRUE))
   }
 }
 

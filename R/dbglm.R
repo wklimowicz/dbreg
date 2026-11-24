@@ -180,13 +180,15 @@ compute_glm_vcov = function(
 #' Postgres, etc.) or in-memory data frame.
 #'
 #' @inheritParams dbreg
-#' @param family A [stats::family] object (`poisson()`, `binomial()`, `gaussian()`),
-#'   family function, or character string (`"poisson"`, `"binomial"`, `"logit"`, `"gaussian"`).
+#' @param family A [stats::family] object (`poisson()`, `binomial()`,
+#'   `binomial("probit")`, `binomial("cloglog")`, `gaussian()`),
+#'   family function, or character string (`"poisson"`, `"binomial"`, `"logit"`,
+#'   `"probit"`, `"cloglog"`, `"gaussian"`).
 #' @param offset Optional character column name or one-sided formula (`~offset_col`)
 #'   specifying an offset with coefficient fixed to 1.
-#' @param fixef_rm Fixed-effect separation/singleton policy: `"none"` (default),
+#' @param fixef_rm Fixed-effect separation policy: `"none"` (default) or
 #'   `"perfect_fit"` (drops separated FE groups with zero outcome sum in Poisson
-#'   or all-0/all-1 outcome in Binomial), `"singletons"`, or `"both"`.
+#'   or all-0/all-1 outcome in Binomial, plus iteratively separated observations).
 #' @param strategy Execution strategy: `"auto"` (default), `"compress"`
 #'   (1-query SQL sufficient-statistic cell grouping + C++ HDFE-IRLS), `"demean"`
 #'   (C++17 / OpenMP HDFE-IRLS), or `"moments"` (0-FE SQL sufficient-statistic IRLS).
@@ -224,11 +226,14 @@ dbglm = function(
   fixef_rm = match.arg(fixef_rm)
   fam_info = resolve_dbglm_family(family)
 
-  if (!is.null(control)) {
-    ctrl = do.call(dbglm_control, control)
-    tol = ctrl[["glm_tol"]]
-    max_iter = ctrl[["glm_max_iter"]]
+  ctrl = if (!is.null(control)) {
+    do.call(dbglm_control, control)
+  } else {
+    dbglm_control(glm_tol = tol, glm_max_iter = max_iter)
   }
+  tol = ctrl[["glm_tol"]]
+  max_iter = ctrl[["glm_max_iter"]]
+  control = ctrl
   if (inherits(weights, "formula")) weights = all.vars(weights)[1L]
   if (inherits(offset, "formula")) offset = all.vars(offset)[1L]
 
@@ -246,7 +251,7 @@ dbglm = function(
       "fml", "conn", "table", "data", "path", "weights", "offset",
       "vcov_type_req", "cluster_var", "ssc", "ssc_parsed", "fixef_rm",
       "strategy", "sql_only", "data_only", "compress_ratio", "compress_nmax",
-      "drop_missings", "verbose", "fam_info", "tol", "max_iter"
+      "drop_missings", "verbose", "fam_info", "tol", "max_iter", "control"
     )
   )
   inputs[["caller"]] = "dbglm"
@@ -356,13 +361,36 @@ execute_dbglm_fit = function(inputs, xvars_sql, xvar_names) {
   max_iter = inputs[["max_iter"]]
   fixef_rm = inputs[["fixef_rm"]]
   ssc_parsed = inputs[["ssc_parsed"]]
-  threads = as.integer(getOption("dbreg.threads", 4L))
-  if (!is.finite(threads) || threads < 1L) threads = 4L
+  threads = as.integer(getOption("dbreg.threads", 2L))
+  if (!is.finite(threads) || threads < 1L) threads = 2L
+  ctrl = inputs[["control"]]
+  ctrl_vec = as.numeric(c(
+    ctrl[["score_tol"]],
+    ctrl[["step_max_halvings"]],
+    ctrl[["collin_tol"]],
+    ctrl[["fe_tol"]],
+    ctrl[["fe_max_iter"]]
+  ))
+
+  # Validate impossible explicit strategy overrides before running
+  if (identical(strategy, "moments") && length(fe) > 0L) {
+    stop(
+      "[dbglm] strategy = 'moments' does not support fixed effects; use 'auto', 'compress', or 'demean'.",
+      call. = FALSE
+    )
+  }
+  if (identical(strategy, "compress") &&
+      (family_code == 3L || !is.null(offset) || vcov_type_req != "iid")) {
+    stop(
+      "[dbglm] strategy = 'compress' requires an IID non-Gaussian GLM without offsets.",
+      call. = FALSE
+    )
+  }
 
   # 1. Try 1-query SQL sufficient-statistic cell compression ("compress")
   # Exact for IID non-Gaussian (Poisson / Binomial) models without offsets;
   # HC1/cluster and Gaussian need row-level residuals or within-cell y^2.
-  try_compress = strategy %in% c("auto", "compress", "demean") &&
+  try_compress = strategy %in% c("auto", "compress") &&
                  family_code != 3L &&
                  is.null(offset) &&
                  vcov_type_req == "iid" &&
@@ -383,17 +411,38 @@ execute_dbglm_fit = function(inputs, xvars_sql, xvar_names) {
     return(execute_dbglm_sql_moments(inputs, xvars_sql, xvar_names))
   }
 
-  # Guard remote backends against unbounded full-table pulls for HDFE models
-  if (!identical(backend, "duckdb") && !isTRUE(inputs[["sql_only"]]) && !isTRUE(inputs[["data_only"]])) {
+  # Guard against unbounded full-table pulls for client-side C++ IRLS
+  if (!isTRUE(inputs[["sql_only"]]) && !isTRUE(inputs[["data_only"]])) {
     cnt_df = tryCatch(dbGetQuery(conn, paste("SELECT CAST(COUNT(*) AS BIGINT) AS n", from_statement)), error = function(e) NULL)
-    if (!is.null(cnt_df) && as.numeric(cnt_df[["n"]]) > 1000000) {
-      stop(
-        sprintf(
-          "[dbglm] Non-compressible HDFE GLM on remote backend '%s' has %s rows (> 1,000,000 limit for client-side C++ IRLS).",
-          backend, format(as.numeric(cnt_df[["n"]]), big.mark = ",")
-        ),
-        call. = FALSE
-      )
+    if (!identical(backend, "duckdb")) {
+      if (is.null(cnt_df) || nrow(cnt_df) != 1L || !is.finite(as.numeric(cnt_df[["n"]]))) {
+        stop(
+          sprintf("[dbglm] Could not verify row count on remote backend '%s' before client-side C++ IRLS.", backend),
+          call. = FALSE
+        )
+      }
+      if (as.numeric(cnt_df[["n"]]) > 1000000) {
+        stop(
+          sprintf(
+            "[dbglm] Non-compressible HDFE GLM on remote backend '%s' has %s rows (> 1,000,000 limit for client-side C++ IRLS).",
+            backend, format(as.numeric(cnt_df[["n"]]), big.mark = ",")
+          ),
+          call. = FALSE
+        )
+      }
+    } else if (!is.null(cnt_df) && nrow(cnt_df) == 1L && is.finite(as.numeric(cnt_df[["n"]]))) {
+      n_est = as.numeric(cnt_df[["n"]])
+      ncols_fetch = 1L + length(xvar_names) + length(fe) + (!is.null(weights)) + (!is.null(offset)) + (!is.null(cluster_var))
+      mem_budget = getOption("dbreg.local_solver_max_bytes", 2.5e9)
+      if (n_est * ncols_fetch * 8 > mem_budget) {
+        stop(
+          sprintf(
+            "[dbglm] Estimated in-memory data size (%.1f MB) exceeds dbreg.local_solver_max_bytes (%.1f MB).",
+            n_est * ncols_fetch * 8 / 1e6, mem_budget / 1e6
+          ),
+          call. = FALSE
+        )
+      }
     }
   }
 
@@ -444,7 +493,8 @@ execute_dbglm_fit = function(inputs, xvars_sql, xvar_names) {
     as.numeric(tol),
     as.integer(max_iter),
     as.integer(threads),
-    as.logical(fixef_rm %in% c("perfect_fit", "both")),
+    identical(fixef_rm, "perfect_fit"),
+    ctrl_vec,
     PACKAGE = "dbreg"
   )
 
@@ -464,7 +514,7 @@ execute_dbglm_fit = function(inputs, xvars_sql, xvar_names) {
 
 #' Execute 1-query SQL sufficient-statistic compressed dbglm
 #' @keywords internal
-execute_dbglm_compress = function(inputs, xvars_sql, xvar_names, threads = 4L) {
+execute_dbglm_compress = function(inputs, xvars_sql, xvar_names, threads = 2L) {
   conn = inputs[["conn"]]
   backend = detect_backend(conn)[["name"]]
   fe = inputs[["fe"]]
@@ -472,7 +522,21 @@ execute_dbglm_compress = function(inputs, xvars_sql, xvar_names, threads = 4L) {
   weights = inputs[["weights"]]
   from_statement = inputs[["from_statement"]]
   strategy = inputs[["strategy"]]
-  c_max = as.integer(min(inputs[["compress_nmax"]], 300000L))
+  max_cap = if (identical(backend, "duckdb")) 300000L else 50000L
+  c_max = as.integer(min(inputs[["compress_nmax"]], max_cap))
+  comp_ratio_max = if (!is.null(inputs[["compress_ratio"]]) && is.finite(inputs[["compress_ratio"]])) {
+    as.numeric(inputs[["compress_ratio"]])
+  } else {
+    0.85
+  }
+  ctrl = inputs[["control"]]
+  ctrl_vec = as.numeric(c(
+    ctrl[["score_tol"]],
+    ctrl[["step_max_halvings"]],
+    ctrl[["collin_tol"]],
+    ctrl[["fe_tol"]],
+    ctrl[["fe_max_iter"]]
+  ))
 
   x_cols = paste0("__x", seq_along(xvar_names))
   fe_cols = if (length(fe)) paste0("__fe", seq_along(fe)) else character(0)
@@ -497,42 +561,68 @@ execute_dbglm_compress = function(inputs, xvars_sql, xvar_names, threads = 4L) {
         " FROM (", sql_limit(base_subq, 4096L, backend), ") s) t"
       )
       g_probe = tryCatch(as.numeric(dbGetQuery(conn, probe_sql)[["g"]]), error = function(e) NA_real_)
-      if (!is.finite(g_probe) || g_probe > 3500L) {
+      probe_lim = if (identical(backend, "duckdb")) 3500L else 2048L
+      if (!is.finite(g_probe) || g_probe > probe_lim) {
         return(NULL)
+      }
+      # On remote warehouses, verify total distinct cell count <= c_max with a
+      # 1-integer COUNT(*) before transferring wide compressed cells over wire.
+      if (!identical(backend, "duckdb")) {
+        cnt_sql = paste0(
+          "WITH base AS (\n  ", base_subq, "\n)\n",
+          "SELECT CAST(COUNT(*) AS BIGINT) AS g FROM (",
+          sql_limit(paste("SELECT 1 AS __one FROM base GROUP BY", group_expr), c_max + 1L, backend),
+          ") _cg"
+        )
+        g_tot = tryCatch(as.numeric(dbGetQuery(conn, cnt_sql)[["g"]]), error = function(e) NA_real_)
+        if (!is.finite(g_tot) || g_tot < 1 || g_tot > c_max) {
+          return(NULL)
+        }
       }
     }
   }
 
   fam_code = inputs[["fam_info"]][["code"]]
-  want_pois_ll = (fam_code == 1L && identical(backend, "duckdb"))
-  agg_terms = if (is.null(weights)) {
-    c(
-      "CAST(COUNT(*) AS BIGINT) AS __n",
-      paste0(cast_dbl("COUNT(*)"), " AS __w"),
-      "AVG(__y_in) AS __y",
-      if (want_pois_ll) "SUM(LGAMMA(__y_in + 1.0)) AS __lgamma_y",
-      if (want_pois_ll) "SUM(CASE WHEN __y_in > 0 THEN __y_in * LN(__y_in) ELSE 0.0 END) AS __ylny"
-    )
-  } else {
-    c(
-      "CAST(COUNT(*) AS BIGINT) AS __n",
-      "SUM(__w_in) AS __w",
-      "SUM(__w_in * __y_in) / SUM(__w_in) AS __y",
-      if (want_pois_ll) "SUM(__w_in * LGAMMA(__y_in + 1.0)) AS __lgamma_y",
-      if (want_pois_ll) "SUM(__w_in * CASE WHEN __y_in > 0 THEN __y_in * LN(__y_in) ELSE 0.0 END) AS __ylny"
+  log_fn = if (identical(backend, "sqlserver")) "LOG" else "LN"
+  want_pois_ylny = (fam_code == 1L)
+  build_cell_sql = function(include_lgamma) {
+    agg_terms = if (is.null(weights)) {
+      c(
+        "CAST(COUNT(*) AS BIGINT) AS __n",
+        paste0(cast_dbl("COUNT(*)"), " AS __w"),
+        "AVG(__y_in) AS __y",
+        if (include_lgamma) "SUM(LGAMMA(__y_in + 1.0)) AS __lgamma_y",
+        if (want_pois_ylny) sprintf("SUM(CASE WHEN __y_in > 0 THEN __y_in * %s(__y_in) ELSE 0.0 END) AS __ylny", log_fn)
+      )
+    } else {
+      c(
+        "CAST(COUNT(*) AS BIGINT) AS __n",
+        "SUM(__w_in) AS __w",
+        "SUM(__w_in * __y_in) / SUM(__w_in) AS __y",
+        if (include_lgamma) "SUM(__w_in * LGAMMA(__y_in + 1.0)) AS __lgamma_y",
+        if (want_pois_ylny) sprintf("SUM(__w_in * CASE WHEN __y_in > 0 THEN __y_in * %s(__y_in) ELSE 0.0 END) AS __ylny", log_fn)
+      )
+    }
+    paste0(
+      "WITH base AS (\n  ", base_subq, "\n)\n",
+      "SELECT ", group_expr, ", ", paste(agg_terms, collapse = ", "),
+      "\nFROM base\nGROUP BY ", group_expr
     )
   }
 
-  raw_cell_sql = paste0(
-    "WITH base AS (\n  ", base_subq, "\n)\n",
-    "SELECT ", group_expr, ", ", paste(agg_terms, collapse = ", "),
-    "\nFROM base\nGROUP BY ", group_expr
-  )
+  want_lgamma = (fam_code == 1L && backend %in% c("duckdb", "postgres", "spark", "bigquery"))
+  raw_cell_sql = build_cell_sql(want_lgamma)
   if (isTRUE(inputs[["sql_only"]])) {
     return(raw_cell_sql)
   }
   cell_sql = sql_limit(raw_cell_sql, c_max + 1L, backend)
   cells = tryCatch(dbGetQuery(conn, cell_sql), error = function(e) NULL)
+  if (is.null(cells) && want_lgamma) {
+    # Retry without LGAMMA on backends that lack it (deviance remains exact via __ylny)
+    raw_cell_sql = build_cell_sql(FALSE)
+    cell_sql = sql_limit(raw_cell_sql, c_max + 1L, backend)
+    cells = tryCatch(dbGetQuery(conn, cell_sql), error = function(e) NULL)
+  }
   if (is.null(cells) || !nrow(cells) || nrow(cells) > c_max) {
     return(NULL)
   }
@@ -541,7 +631,7 @@ execute_dbglm_compress = function(inputs, xvars_sql, xvar_names, threads = 4L) {
   }
 
   n_total = sum(as.numeric(cells[["__n"]]))
-  if (!identical(strategy, "compress") && nrow(cells) > 0.85 * n_total && n_total >= 1000) {
+  if (!identical(strategy, "compress") && nrow(cells) > comp_ratio_max * n_total && n_total >= 1000) {
     return(NULL)
   }
 
@@ -569,7 +659,8 @@ execute_dbglm_compress = function(inputs, xvars_sql, xvar_names, threads = 4L) {
     as.numeric(inputs[["tol"]]),
     as.integer(inputs[["max_iter"]]),
     as.integer(threads),
-    as.logical(inputs[["fixef_rm"]] %in% c("perfect_fit", "both")),
+    identical(inputs[["fixef_rm"]], "perfect_fit"),
+    ctrl_vec,
     PACKAGE = "dbreg"
   )
 
@@ -585,16 +676,22 @@ execute_dbglm_compress = function(inputs, xvars_sql, xvar_names, threads = 4L) {
     swy = sum(as.numeric(cells[["__w"]])[keep_idx] * as.numeric(cells[["__y"]])[keep_idx])
     p0 = min(max(swy / max(sw, 1e-30), 1e-15), 1 - 1e-15)
     res[["null_deviance"]] = -2.0 * (swy * log(p0) + (sw - swy) * log(1 - p0))
-  } else if (fam_code == 1L && want_pois_ll && "__lgamma_y" %in% names(cells)) {
+  } else if (fam_code == 1L) {
     wc = as.numeric(cells[["__w"]])[keep_idx]
     yc = as.numeric(cells[["__y"]])[keep_idx]
-    cell_lgamma = sum(wc * lgamma(yc + 1.0))
-    row_lgamma = sum(as.numeric(cells[["__lgamma_y"]])[keep_idx])
-    res[["loglik"]] = as.numeric(res[["loglik"]]) + cell_lgamma - row_lgamma
-    cell_ylny = sum(wc * ifelse(yc > 0, yc * log(pmax(yc, 1e-30)), 0.0))
-    row_ylny = sum(as.numeric(cells[["__ylny"]])[keep_idx])
-    res[["deviance"]] = as.numeric(res[["deviance"]]) + 2.0 * (row_ylny - cell_ylny)
-    res[["null_deviance"]] = as.numeric(res[["null_deviance"]]) + 2.0 * (row_ylny - cell_ylny)
+    if ("__ylny" %in% names(cells)) {
+      cell_ylny = sum(wc * ifelse(yc > 0, yc * log(pmax(yc, 1e-30)), 0.0))
+      row_ylny = sum(as.numeric(cells[["__ylny"]])[keep_idx])
+      res[["deviance"]] = as.numeric(res[["deviance"]]) + 2.0 * (row_ylny - cell_ylny)
+      res[["null_deviance"]] = as.numeric(res[["null_deviance"]]) + 2.0 * (row_ylny - cell_ylny)
+    }
+    if ("__lgamma_y" %in% names(cells)) {
+      cell_lgamma = sum(wc * lgamma(yc + 1.0))
+      row_lgamma = sum(as.numeric(cells[["__lgamma_y"]])[keep_idx])
+      res[["loglik"]] = as.numeric(res[["loglik"]]) + cell_lgamma - row_lgamma
+    } else {
+      res[["loglik"]] = NA_real_
+    }
   }
 
   finalize_cpp_glm_output(
@@ -644,14 +741,43 @@ execute_dbglm_sql_moments = function(inputs, xvars_sql, xvar_names) {
   if (isTRUE(inputs[["sql_only"]])) {
     return(paste0(base_cte, "\nSELECT COUNT(*) AS n_total, SUM(__w * __y) AS sum_wy FROM base"))
   }
+  if (isTRUE(inputs[["data_only"]])) {
+    stop("[dbglm] data_only = TRUE is not supported with strategy = 'moments'.", call. = FALSE)
+  }
 
+  ctrl = inputs[["control"]]
+  score_tol = ctrl[["score_tol"]]
+  step_max_halvings = ctrl[["step_max_halvings"]]
+
+  init_extra = if (family_code == 1L) {
+    ", SUM(__w * CASE WHEN __y > 0 THEN __y * LN(__y) ELSE 0.0 END) AS sum_wylny"
+  } else if (family_code == 3L) {
+    ", SUM(__w * __y * __y) AS sum_wy2"
+  } else {
+    ""
+  }
   init_df = dbGetQuery(
     conn,
-    paste0(base_cte, "\nSELECT CAST(COUNT(*) AS BIGINT) AS n_total, SUM(__w) AS sum_w, SUM(__w * __y) AS sum_wy FROM base")
+    paste0(base_cte, "\nSELECT CAST(COUNT(*) AS BIGINT) AS n_total, SUM(__w) AS sum_w, SUM(__w * __y) AS sum_wy", init_extra, " FROM base")
   )
   n_total = as.numeric(init_df[["n_total"]])
+  if (!is.finite(n_total) || n_total < 1) {
+    stop("[dbglm] No observations in estimation sample.", call. = FALSE)
+  }
   sum_w = as.numeric(init_df[["sum_w"]])
-  y_mean = as.numeric(init_df[["sum_wy"]]) / max(sum_w, 1e-30)
+  sum_wy = as.numeric(init_df[["sum_wy"]])
+  y_mean = sum_wy / max(sum_w, 1e-30)
+  null_dev_sql = if (family_code %in% c(2L, 4L, 5L)) {
+    p0 = min(max(y_mean, 1e-15), 1 - 1e-15)
+    -2.0 * (sum_wy * log(p0) + (sum_w - sum_wy) * log(1 - p0))
+  } else if (family_code == 3L) {
+    max(0.0, as.numeric(init_df[["sum_wy2"]]) - (sum_wy * sum_wy) / max(sum_w, 1e-30))
+  } else if (family_code == 1L) {
+    mu0 = max(y_mean, 1e-30)
+    max(0.0, 2.0 * (as.numeric(init_df[["sum_wylny"]]) - sum_wy * log(mu0)))
+  } else {
+    NA_real_
+  }
 
   beta = rep(0.0, p)
   if (intercept) {
@@ -770,9 +896,43 @@ execute_dbglm_sql_moments = function(inputs, xvars_sql, xvar_names) {
 
     rel_change = abs(dev_new - dev_old) / (0.1 + abs(dev_new))
     max_db = max(abs(delta) / (1.0 + abs(beta)))
-    beta = beta + delta
+    max_score = max(abs(g_vec[match(kept_names, all_x_names)]))
+    beta_prev = beta
+    step_scale = 1.0
+    if (it > 1L && is.finite(dev_old) && (!is.finite(dev_new) || dev_new > dev_old + 1e-6 * (1.0 + abs(dev_old))) && step_max_halvings > 0L) {
+      for (hv in seq_len(step_max_halvings)) {
+        step_scale = 0.5^hv
+        beta_try = beta_prev + step_scale * delta
+        lin_try = sprintf("(%.17e * %s)", beta_try, all_x_sql)
+        eta_try = paste0("(__off + ", paste(lin_try, collapse = " + "), ")")
+        eta_try_c = if (family_code == 1L) {
+          paste0("LEAST(GREATEST(", eta_try, ", -35.0), 35.0)")
+        } else if (family_code == 2L) {
+          paste0("LEAST(GREATEST(", eta_try, ", -30.0), 30.0)")
+        } else if (family_code == 4L) {
+          paste0("LEAST(GREATEST(", eta_try, ", -8.0), 8.0)")
+        } else if (family_code == 5L) {
+          paste0("LEAST(GREATEST(", eta_try, ", -30.0), 3.5)")
+        } else {
+          eta_try
+        }
+        dev_try_sql = paste0(
+          base_cte, ",\nwork_eta AS (\n  SELECT __y, __w, ", eta_try_c, " AS __eta FROM base\n),\n",
+          "work0 AS (\n  SELECT *, ", mu_sql, " AS __mu FROM work_eta\n)\n",
+          "SELECT ", dev_sql, " FROM work0"
+        )
+        dev_try = as.numeric(dbGetQuery(conn, dev_try_sql)[["dev"]])
+        if (is.finite(dev_try) && dev_try <= dev_old + 1e-6 * (1.0 + abs(dev_old))) {
+          dev_new = dev_try
+          break
+        }
+      }
+      rel_change = abs(dev_new - dev_old) / (0.1 + abs(dev_new))
+      max_db = max(abs(step_scale * delta) / (1.0 + abs(beta_prev)))
+    }
+    beta = beta_prev + step_scale * delta
     dev_old = dev_new
-    if (it > 1L && rel_change < tol && max_db < sqrt(tol)) {
+    if ((it > 1L || max_iter == 1L) && ((rel_change < tol && max_db < sqrt(tol)) || (max_score <= score_tol && max_db < sqrt(tol)))) {
       converged = TRUE
       break
     }
@@ -904,7 +1064,7 @@ execute_dbglm_sql_moments = function(inputs, xvars_sql, xvar_names) {
     offset = offset,
     family = fam_info[["family_obj"]],
     deviance = dev_old,
-    null.deviance = NA_real_,
+    null.deviance = null_dev_sql,
     loglik = if (family_code %in% c(2L, 4L, 5L)) {
       -0.5 * dev_old
     } else if (family_code == 3L) {
@@ -1103,14 +1263,18 @@ summary.dbglm = function(object, ...) {
 #' @importFrom stats logLik
 #' @export
 logLik.dbglm = function(object, ...) {
+  fam_name = if (!is.null(object[["family"]])) tolower(object[["family"]][["family"]]) else ""
   ll = object[["loglik"]]
   if (is.null(ll) || !is.finite(ll)) {
-    ll = -0.5 * as.numeric(object[["deviance"]])
+    ll = if (identical(fam_name, "binomial")) {
+      -0.5 * as.numeric(object[["deviance"]])
+    } else {
+      NA_real_
+    }
   }
   p_kept = nrow(object[["coeftable"]])
   n_fe_levels = object[["n_fe_levels"]]
   df_fe = if (length(n_fe_levels) > 0L) (sum(n_fe_levels) - (length(n_fe_levels) - 1L)) else 0
-  fam_name = if (!is.null(object[["family"]])) tolower(object[["family"]][["family"]]) else ""
   extra_df = if (identical(fam_name, "gaussian")) 1L else 0L
   val = as.numeric(ll)
   attr(val, "df") = as.numeric(p_kept + df_fe + extra_df)

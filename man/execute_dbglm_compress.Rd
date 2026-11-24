@@ -4,7 +4,7 @@
 \alias{execute_dbglm_compress}
 \title{Execute 1-query SQL sufficient-statistic compressed dbglm}
 \usage{
-execute_dbglm_compress(inputs, xvars_sql, xvar_names, threads = 4L)
+execute_dbglm_compress(inputs, xvars_sql, xvar_names, threads = 2L)
 }
 \description{
 Execute 1-query SQL sufficient-statistic compressed dbglm

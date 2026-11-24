@@ -21,7 +21,14 @@ Alternating projections (AP) recover exact fixed effects when the
 \code{"demean"} strategy can't demean analytically, e.g. for unbalanced or
 weighted two-way FE, or three or more FE. Used by \code{\link[=dbreg]{dbreg()}} and \code{\link[=dbivreg]{dbivreg()}}.
 \itemize{
-\item \code{dbreg.ap_max_iter}: Maximum number of AP cycles. Default \code{100}.
+\item \code{dbreg.ap_max_iter}: Maximum number of AP cycles. Default \code{1000}.
+\item \code{dbreg.local_solver}: Logical; enable local C++17 / OpenMP HDFE solver on
+DuckDB connections. Default \code{TRUE}.
+\item \code{dbreg.local_solver_max_bytes}: Maximum estimated scan bytes for the local
+C++ HDFE solver before falling back to SQL AP. Default \code{2.5e9}.
+\item \code{dbreg.threads}: Number of OpenMP threads for the local C++ solver. Default \code{2L}.
+\item \code{dbreg.fe_max_iter}: Maximum PCG / MAP iterations for the local C++ HDFE
+solver. Default \code{10000L}.
 \item \code{dbreg.ap_tol}: Convergence tolerance, i.e. the largest absolute
 (weighted) group mean left in any demeaned variable. Default \code{1e-10}. On
 large datasets, AP can stall around \code{1e-8} because of floating-point

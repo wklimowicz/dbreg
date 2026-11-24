@@ -155,11 +155,17 @@ static int32_t encode_vector(SEXP vec, std::vector<int32_t>& out) {
   if (TYPEOF(vec) == REALSXP) {
     const double* p = REAL(vec);
     if (Rf_inherits(vec, "integer64")) {
-      const int64_t* p64 = reinterpret_cast<const int64_t*>(p);
-      int64_t min_v = p64[0], max_v = p64[0];
+      const char* raw_bytes = reinterpret_cast<const char*>(p);
+      auto load_i64 = [&](size_t idx) -> int64_t {
+        int64_t v = 0;
+        std::memcpy(&v, raw_bytes + idx * sizeof(int64_t), sizeof(int64_t));
+        return v;
+      };
+      int64_t min_v = load_i64(0), max_v = min_v;
       for (size_t i = 1; i < n; ++i) {
-        if (p64[i] < min_v) min_v = p64[i];
-        if (p64[i] > max_v) max_v = p64[i];
+        int64_t vi = load_i64(i);
+        if (vi < min_v) min_v = vi;
+        if (vi > max_v) max_v = vi;
       }
       uint64_t diff = static_cast<uint64_t>(max_v) - static_cast<uint64_t>(min_v);
       if (max_v >= min_v && diff < static_cast<uint64_t>(max_span)) {
@@ -168,7 +174,7 @@ static int32_t encode_vector(SEXP vec, std::vector<int32_t>& out) {
         int32_t next_id = 0;
         uint64_t umin = static_cast<uint64_t>(min_v);
         for (size_t i = 0; i < n; ++i) {
-          size_t idx = static_cast<size_t>(static_cast<uint64_t>(p64[i]) - umin);
+          size_t idx = static_cast<size_t>(static_cast<uint64_t>(load_i64(i)) - umin);
           int32_t id = remap[idx];
           if (id < 0) {
             id = next_id++;
@@ -181,7 +187,7 @@ static int32_t encode_vector(SEXP vec, std::vector<int32_t>& out) {
       int32_t next_id = 0;
       FastIdMap map(std::min<size_t>(n, 65536));
       for (size_t i = 0; i < n; ++i) {
-        uint64_t k = static_cast<uint64_t>(p64[i]);
+        uint64_t k = static_cast<uint64_t>(load_i64(i));
         out[i] = map.get_or_insert(k, next_id);
       }
       return next_id;
@@ -340,39 +346,40 @@ static bool schur_pcg_demean(
   const int32_t* c_big = codes[big_k].data();
   const double* ih_big = inv_h[big_k].data();
 
-  // Fast Path 1 (dense-to-CSR): R >= 2 with G_rest <= 6000, OR R == 1 with G_rest <= 128,
-  // OR R == 1 with 128 < G_rest <= 4096 ONLY when the bipartite graph is sparse enough that
-  // Schur assembly work sum_g min(dg, G_rest)^2 / 2 <= 8 * n (prevents O(G^3) blowup on dense
-  // gravity-trade graphs where matrix-free PCG converges in ~6 iterations!).
-  bool use_dense_csr = (G_rest > 0 && ((R == 1 && G_rest <= 128) || (R >= 2 && G_rest <= 6000)));
+  // Fast Path 1 (dense-to-CSR): R == 1 with G_rest <= 128, OR R >= 2 with G_rest <= 256,
+  // OR (R == 1 && G_rest <= 4096) / (R >= 2 && G_rest <= 6000) ONLY when Schur assembly
+  // work sum_g min(dg * R, G_rest)^2 / 2 <= 8 * n (prevents O(G_big * G_rest^2) blowup).
+  bool use_dense_csr = (G_rest > 0 && ((R == 1 && G_rest <= 128) || (R >= 2 && G_rest <= 256)));
   bool use_sparse_upper_csr = false;
   std::vector<int32_t> head;
-  if (!use_dense_csr && G_rest > 128 && G_rest <= 4096 && R == 1) {
+  if (!use_dense_csr && G_rest > 0 && ((R == 1 && G_rest <= 4096) || (R >= 2 && G_rest <= 6000))) {
     head.assign(G_big + 1, 0);
     for (size_t i = 0; i < n; ++i) head[c_big[i] + 1]++;
     int64_t est_pairs = 0;
     const int64_t flop_cap = static_cast<int64_t>(n) * 8LL;
     for (size_t g = 0; g < G_big; ++g) {
-      int64_t dg = std::min<int64_t>(head[g + 1], static_cast<int64_t>(G_rest));
+      int64_t dg = std::min<int64_t>(static_cast<int64_t>(head[g + 1]) * static_cast<int64_t>(R), static_cast<int64_t>(G_rest));
       est_pairs += dg * (dg + 1) / 2;
       if (est_pairs > flop_cap) break;
     }
     if (est_pairs <= flop_cap) {
       use_dense_csr = true;
+    } else {
+      head.clear();
     }
-    head.clear();
   }
   if (!use_dense_csr && G_rest > 4096 && G_rest <= 250000) {
     head.assign(G_big + 1, 0);
     for (size_t i = 0; i < n; ++i) head[c_big[i] + 1]++;
     int64_t est_pairs = 0;
+    const int64_t pair_cap = std::min<int64_t>(350000000LL, static_cast<int64_t>(n) * 20LL);
     for (size_t g = 0; g < G_big; ++g) {
       int64_t dg = head[g + 1];
       int64_t t = std::min<int64_t>(dg * static_cast<int64_t>(R), static_cast<int64_t>(G_rest));
       est_pairs += t * (t + 1) / 2;
-      if (est_pairs > 350000000LL) break;
+      if (est_pairs > pair_cap) break;
     }
-    if (est_pairs <= 350000000LL) {
+    if (est_pairs <= pair_cap) {
       use_sparse_upper_csr = true;
       for (size_t g = 0; g < G_big; ++g) head[g + 1] += head[g];
     } else {
@@ -414,8 +421,10 @@ static bool schur_pcg_demean(
       }
     }
     // 3. Group observations by c_big[i] in 1 counting-sort pass to accumulate -C^T D_big^{-1} C
-    std::vector<int32_t> head(G_big + 1, 0);
-    for (size_t i = 0; i < n; ++i) head[c_big[i] + 1]++;
+    if (head.empty()) {
+      head.assign(G_big + 1, 0);
+      for (size_t i = 0; i < n; ++i) head[c_big[i] + 1]++;
+    }
     for (size_t g = 0; g < G_big; ++g) head[g + 1] += head[g];
     std::vector<int32_t> cursor = head;
     std::vector<int32_t> obs_by_big(n);
@@ -601,7 +610,7 @@ static bool schur_pcg_demean(
             int32_t hi = (u1 < u2) ? u2 : u1;
             auto& rl = rows[lo];
             rl.push_back({hi, wi});
-            if (rl.size() >= 1024) compact_row(rl);
+            if (rl.size() >= 128) compact_row(rl);
           }
         }
       }
@@ -640,7 +649,7 @@ static bool schur_pcg_demean(
           int32_t ub = touched[b];
           ra.push_back({ub, -va * acc[ub]});
         }
-        if (ra.size() >= 1024) compact_row(ra);
+        if (ra.size() >= 128) compact_row(ra);
       }
       for (size_t a = 0; a < nt; ++a) acc[touched[a]] = 0.0;
     }
@@ -707,7 +716,7 @@ static bool schur_pcg_demean(
     std::vector<double> z_vec(G_rest, 0.0);
     std::vector<double> p_vec(G_rest, 0.0);
     std::vector<double> Ap_vec(G_rest, 0.0);
-    std::vector<double> row_sum(R > 1 ? n : 0, 0.0);
+    std::vector<double> row_sum((!use_dense_csr && !use_sparse_upper_csr && R > 1) ? n : 0, 0.0);
 
     double rz_old = 0.0, s_n = 0.0;
     for (size_t g = 0; g < G_rest; ++g) {
@@ -966,6 +975,7 @@ static bool solve_small_sym(int P, const std::vector<double>& A_in, const std::v
 struct DemeanState {
   size_t n;
   size_t M;
+  int threads;
   std::vector<double> Y;
   std::vector<double> w;
   bool has_w;
@@ -997,6 +1007,7 @@ SEXP dbreg_fe_demean_cpp(SEXP yx_list, SEXP fe_list, SEXP w_sexp, SEXP cl_sexp,
   R_RegisterCFinalizerEx(state_ptr, finalize_state, TRUE);
   st->n = n;
   st->M = M;
+  st->threads = threads;
   st->Y.resize(n * M);
   for (size_t m = 0; m < M; ++m) {
     SEXP col = VECTOR_ELT(yx_list, static_cast<R_xlen_t>(m));
@@ -1185,7 +1196,7 @@ SEXP dbreg_fe_meat_cpp(SEXP state_ptr, SEXP kept_idx_sexp, SEXP beta_sexp, SEXP 
 
   std::vector<double> resid(n);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (n > 32768)
+#pragma omp parallel for schedule(static) num_threads(st->threads) if (n > 32768)
 #endif
   for (size_t i = 0; i < n; ++i) {
     double yhat = 0.0;
@@ -1207,7 +1218,7 @@ SEXP dbreg_fe_meat_cpp(SEXP state_ptr, SEXP kept_idx_sexp, SEXP beta_sexp, SEXP 
         double acc = 0.0;
         if (w_ptr) {
 #ifdef _OPENMP
-#pragma omp parallel for reduction(+ : acc) if (n > 32768)
+#pragma omp parallel for reduction(+ : acc) num_threads(st->threads) if (n > 32768)
 #endif
           for (size_t i = 0; i < n; ++i) {
             double we = w_ptr[i] * resid[i];
@@ -1215,7 +1226,7 @@ SEXP dbreg_fe_meat_cpp(SEXP state_ptr, SEXP kept_idx_sexp, SEXP beta_sexp, SEXP 
           }
         } else {
 #ifdef _OPENMP
-#pragma omp parallel for reduction(+ : acc) if (n > 32768)
+#pragma omp parallel for reduction(+ : acc) num_threads(st->threads) if (n > 32768)
 #endif
           for (size_t i = 0; i < n; ++i) {
             double e = resid[i];
@@ -1231,7 +1242,7 @@ SEXP dbreg_fe_meat_cpp(SEXP state_ptr, SEXP kept_idx_sexp, SEXP beta_sexp, SEXP 
     std::vector<double> scores(G * P, 0.0);
     const int32_t* cl = st->cl_codes.data();
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (P > 1 && n > 16384)
+#pragma omp parallel for schedule(static) num_threads(st->threads) if (P > 1 && n > 16384)
 #endif
     for (size_t j = 0; j < P; ++j) {
       const double* xj = st->Y.data() + static_cast<size_t>(kept[j] - 1) * n;
@@ -1263,55 +1274,62 @@ SEXP dbreg_fe_meat_cpp(SEXP state_ptr, SEXP kept_idx_sexp, SEXP beta_sexp, SEXP 
 SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp,
                              SEXP offset_sexp, SEXP cl_sexp, SEXP family_sexp,
                              SEXP vcov_sexp, SEXP tol_sexp, SEXP max_iter_sexp,
-                             SEXP threads_sexp, SEXP fixef_rm_sexp) {
+                             SEXP threads_sexp, SEXP fixef_rm_sexp, SEXP control_sexp) {
   size_t n = static_cast<size_t>(Rf_xlength(y_sexp));
   size_t P = static_cast<size_t>(Rf_length(x_list));
   size_t K = static_cast<size_t>(Rf_length(fe_list));
-  int family_code = Rf_asInteger(family_sexp); // 1 = poisson(log), 2 = binomial(logit), 3 = gaussian(id)
+  int family_code = Rf_asInteger(family_sexp); // 1 = poisson(log), 2 = logit, 3 = gaussian, 4 = probit, 5 = cloglog
   int vcov_code = Rf_asInteger(vcov_sexp);     // 0 = iid, 1 = hc1, 2 = cluster
   double tol = Rf_asReal(tol_sexp);
   int max_iter = Rf_asInteger(max_iter_sexp);
   int threads = std::max(1, Rf_asInteger(threads_sexp));
   bool fixef_rm_perfect = Rf_asLogical(fixef_rm_sexp);
 
-  std::vector<double> y_in(n);
-  if (TYPEOF(y_sexp) == REALSXP) {
-    std::memcpy(y_in.data(), REAL(y_sexp), n * sizeof(double));
-  } else {
-    const int* p = INTEGER(y_sexp);
-    for (size_t i = 0; i < n; ++i) y_in[i] = static_cast<double>(p[i]);
+  double score_tol = 1e-8;
+  int step_max_halvings = 25;
+  double collin_tol = 1e-10;
+  double fe_tol = 1e-10;
+  int fe_max_iter = 1000;
+  if (!Rf_isNull(control_sexp) && TYPEOF(control_sexp) == REALSXP && Rf_length(control_sexp) >= 5) {
+    const double* cp = REAL(control_sexp);
+    if (std::isfinite(cp[0]) && cp[0] > 0.0) score_tol = cp[0];
+    if (std::isfinite(cp[1]) && cp[1] >= 0.0) step_max_halvings = static_cast<int>(cp[1]);
+    if (std::isfinite(cp[2]) && cp[2] > 0.0) collin_tol = cp[2];
+    if (std::isfinite(cp[3]) && cp[3] > 0.0) fe_tol = cp[3];
+    if (std::isfinite(cp[4]) && cp[4] >= 1.0) fe_max_iter = static_cast<int>(cp[4]);
   }
+
+  auto copy_numeric_vec = [](SEXP s, double* dst, size_t len, const char* label) {
+    if (TYPEOF(s) == REALSXP) {
+      if (len > 0) std::memcpy(dst, REAL(s), len * sizeof(double));
+    } else if (TYPEOF(s) == INTSXP) {
+      const int* p = INTEGER(s);
+      for (size_t i = 0; i < len; ++i) dst[i] = static_cast<double>(p[i]);
+    } else if (TYPEOF(s) == LGLSXP) {
+      const int* p = LOGICAL(s);
+      for (size_t i = 0; i < len; ++i) dst[i] = static_cast<double>(p[i]);
+    } else {
+      Rf_error("%s must be numeric.", label);
+    }
+  };
+
+  std::vector<double> y_in(n);
+  copy_numeric_vec(y_sexp, y_in.data(), n, "Outcome column");
 
   std::vector<double> w_prior(n, 1.0);
   if (!Rf_isNull(w_sexp)) {
-    if (TYPEOF(w_sexp) == REALSXP) {
-      std::memcpy(w_prior.data(), REAL(w_sexp), n * sizeof(double));
-    } else {
-      const int* p = INTEGER(w_sexp);
-      for (size_t i = 0; i < n; ++i) w_prior[i] = static_cast<double>(p[i]);
-    }
+    copy_numeric_vec(w_sexp, w_prior.data(), n, "Weights column");
   }
 
   std::vector<double> off_in(n, 0.0);
   if (!Rf_isNull(offset_sexp)) {
-    if (TYPEOF(offset_sexp) == REALSXP) {
-      std::memcpy(off_in.data(), REAL(offset_sexp), n * sizeof(double));
-    } else {
-      const int* p = INTEGER(offset_sexp);
-      for (size_t i = 0; i < n; ++i) off_in[i] = static_cast<double>(p[i]);
-    }
+    copy_numeric_vec(offset_sexp, off_in.data(), n, "Offset column");
   }
 
   std::vector<double> X_in(n * P);
   for (size_t j = 0; j < P; ++j) {
     SEXP col = VECTOR_ELT(x_list, static_cast<R_xlen_t>(j));
-    if (TYPEOF(col) == REALSXP) {
-      std::memcpy(X_in.data() + j * n, REAL(col), n * sizeof(double));
-    } else {
-      const int* p = INTEGER(col);
-      double* dst = X_in.data() + j * n;
-      for (size_t i = 0; i < n; ++i) dst[i] = static_cast<double>(p[i]);
-    }
+    copy_numeric_vec(col, X_in.data() + j * n, n, "Regressor column");
   }
 
   std::vector<std::vector<int32_t>> raw_codes(K);
@@ -1365,37 +1383,48 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
   size_t na = active_idx.size();
   if (na == 0) Rf_error("No active observations remaining after filtering.");
 
-  std::vector<double> y(na), w(na), offset(na);
-  std::vector<double> X(na * P);
-  for (size_t i = 0; i < na; ++i) {
-    size_t src = active_idx[i];
-    y[i] = y_in[src];
-    w[i] = w_prior[src];
-    offset[i] = off_in[src];
-  }
-  for (size_t j = 0; j < P; ++j) {
-    const double* src_col = X_in.data() + j * n;
-    double* dst_col = X.data() + j * na;
-    for (size_t i = 0; i < na; ++i) dst_col[i] = src_col[active_idx[i]];
-  }
-
+  std::vector<double> y, w, offset, X;
   std::vector<std::vector<int32_t>> codes(K);
   std::vector<int32_t> sizes(K, 0);
-  for (size_t k = 0; k < K; ++k) {
-    codes[k].resize(na);
-    std::vector<int32_t> remap(static_cast<size_t>(raw_sizes[k]), -1);
-    int32_t next_id = 0;
-    const int32_t* ck = raw_codes[k].data();
+  if (na == n && !fixef_rm_perfect) {
+    y = std::move(y_in);
+    w = std::move(w_prior);
+    offset = std::move(off_in);
+    X = std::move(X_in);
+    codes = std::move(raw_codes);
+    sizes = std::move(raw_sizes);
+  } else {
+    y.resize(na);
+    w.resize(na);
+    offset.resize(na);
+    X.resize(na * P);
     for (size_t i = 0; i < na; ++i) {
-      int32_t old_g = ck[active_idx[i]];
-      int32_t id = remap[old_g];
-      if (id < 0) {
-        id = next_id++;
-        remap[old_g] = id;
-      }
-      codes[k][i] = id;
+      size_t src = active_idx[i];
+      y[i] = y_in[src];
+      w[i] = w_prior[src];
+      offset[i] = off_in[src];
     }
-    sizes[k] = next_id;
+    for (size_t j = 0; j < P; ++j) {
+      const double* src_col = X_in.data() + j * n;
+      double* dst_col = X.data() + j * na;
+      for (size_t i = 0; i < na; ++i) dst_col[i] = src_col[active_idx[i]];
+    }
+    for (size_t k = 0; k < K; ++k) {
+      codes[k].resize(na);
+      std::vector<int32_t> remap(static_cast<size_t>(raw_sizes[k]), -1);
+      int32_t next_id = 0;
+      const int32_t* ck = raw_codes[k].data();
+      for (size_t i = 0; i < na; ++i) {
+        int32_t old_g = ck[active_idx[i]];
+        int32_t id = remap[old_g];
+        if (id < 0) {
+          id = next_id++;
+          remap[old_g] = id;
+        }
+        codes[k][i] = id;
+      }
+      sizes[k] = next_id;
+    }
   }
 
   std::vector<int32_t> cl_codes;
@@ -1562,7 +1591,7 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
 
   for (int it = 1; it <= max_iter; ++it) {
     outer_iters = it;
-    double inner_tol = (K > 0) ? std::max(tol * 1e-3, std::min(1e-5, rel_change * rel_change)) : tol;
+    double inner_tol = (K > 0) ? std::max(std::min(fe_tol, tol * 1e-3), std::min(1e-5, rel_change * rel_change)) : fe_tol;
 
     std::memcpy(Y_work.data(), z_resid.data(), na * sizeof(double));
     std::memcpy(Y_work.data() + na, X.data(), na * P * sizeof(double));
@@ -1570,7 +1599,7 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
       build_inv_weights(na, codes, sizes, W_irls.data(), h, inv_h);
       int inner_it = 0;
       demean_matrix_inplace(na, M_work, K, Y_work.data(), W_irls.data(), codes, sizes, h, inv_h,
-                            inner_tol, 1000, threads, inner_it);
+                            inner_tol, fe_max_iter, threads, inner_it);
     }
 
     // Assemble P x P weighted normal equations: A = X_tilde^T W_irls X_tilde, b = X_tilde^T W_irls z_tilde
@@ -1598,7 +1627,13 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
     }
 
     std::vector<double> delta_beta;
-    solve_small_sym(static_cast<int>(P), A, b_rhs, delta_beta, XtWX_inv, kept_idx, 1e-10);
+    solve_small_sym(static_cast<int>(P), A, b_rhs, delta_beta, XtWX_inv, kept_idx, collin_tol);
+
+    double max_score = 0.0;
+    for (int idx : kept_idx) {
+      double sc = std::abs(b_rhs[static_cast<size_t>(idx)]);
+      if (sc > max_score) max_score = sc;
+    }
 
     std::vector<double> eta_prev = eta;
     std::vector<double> delta_eta(na);
@@ -1616,7 +1651,7 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
 
     double dev_new = eval_deviance_and_weights(W_irls, z_resid);
     int halvings = 0;
-    while ((!std::isfinite(dev_new) || dev_new > dev_old + 1e-6 * (1.0 + std::abs(dev_old))) && halvings < 10) {
+    while ((!std::isfinite(dev_new) || dev_new > dev_old + 1e-6 * (1.0 + std::abs(dev_old))) && halvings < step_max_halvings) {
       halvings++;
       double step = std::pow(0.5, halvings);
       for (size_t i = 0; i < na; ++i) eta[i] = eta_prev[i] + step * delta_eta[i];
@@ -1770,7 +1805,7 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
       }
     }
 
-    if (rel_change < tol && max_db < tol * 10.0) {
+    if ((rel_change < tol && max_db < tol * 10.0) || (max_score <= score_tol && max_db < tol * 10.0)) {
       // Re-evaluate X_tilde and Fisher information A = X_tilde^T W_irls X_tilde at the final converged W_irls
       std::memcpy(Y_work.data(), z_resid.data(), na * sizeof(double));
       std::memcpy(Y_work.data() + na, X.data(), na * P * sizeof(double));
@@ -1778,7 +1813,7 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
         build_inv_weights(na, codes, sizes, W_irls.data(), h, inv_h);
         int inner_it = 0;
         demean_matrix_inplace(na, M_work, K, Y_work.data(), W_irls.data(), codes, sizes, h, inv_h,
-                              tol * 1e-3, 1000, threads, inner_it);
+                              std::min(fe_tol, tol * 1e-3), fe_max_iter, threads, inner_it);
       }
       std::fill(A.begin(), A.end(), 0.0);
       std::fill(b_rhs.begin(), b_rhs.end(), 0.0);
@@ -1802,7 +1837,7 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
         }
       }
       std::vector<double> db_final;
-      solve_small_sym(static_cast<int>(P), A, b_rhs, db_final, XtWX_inv, kept_idx, 1e-10);
+      solve_small_sym(static_cast<int>(P), A, b_rhs, db_final, XtWX_inv, kept_idx, collin_tol);
       for (size_t j = 0; j < P; ++j) beta[j] += db_final[j];
       converged = true;
       break;
@@ -1817,7 +1852,9 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
   for (size_t j = 0; j < rank; ++j) INTEGER(kept_sexp)[j] = kept_idx[j] + 1;
 
   SEXP bread_sexp = PROTECT(Rf_allocMatrix(REALSXP, static_cast<int>(rank), static_cast<int>(rank)));
-  std::memcpy(REAL(bread_sexp), XtWX_inv.data(), rank * rank * sizeof(double));
+  if (rank > 0) {
+    std::memcpy(REAL(bread_sexp), XtWX_inv.data(), rank * rank * sizeof(double));
+  }
 
   SEXP meat_sexp = R_NilValue;
   if (vcov_code == 1 || vcov_code == 2) {
@@ -1826,6 +1863,9 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
     std::fill(meat, meat + rank * rank, 0.0);
     // Score residual for canonical links: w_i * (y_i - mu_i) = W_irls[i] * z_resid[i]
     std::vector<double> s_res(na);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(threads) if (na > 32768)
+#endif
     for (size_t i = 0; i < na; ++i) s_res[i] = W_irls[i] * z_resid[i];
 
     if (vcov_code == 1) {
@@ -1834,6 +1874,9 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
         for (size_t b = 0; b <= a; ++b) {
           const double* xb = Y_work.data() + (static_cast<size_t>(kept_idx[b]) + 1) * na;
           double acc = 0.0;
+#ifdef _OPENMP
+#pragma omp parallel for reduction(+ : acc) num_threads(threads) if (na > 32768)
+#endif
           for (size_t i = 0; i < na; ++i) {
             double sr = s_res[i];
             acc += sr * sr * xa[i] * xb[i];
@@ -1845,6 +1888,9 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
     } else if (vcov_code == 2 && n_cl > 0) {
       size_t G = static_cast<size_t>(n_cl);
       std::vector<double> scores(G * rank, 0.0);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(threads) if (rank > 1 && na > 16384)
+#endif
       for (size_t j = 0; j < rank; ++j) {
         const double* xj = Y_work.data() + (static_cast<size_t>(kept_idx[j]) + 1) * na;
         double* sj = scores.data() + j * G;
@@ -1927,7 +1973,11 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
   SET_VECTOR_ELT(out, 9, Rf_ScalarInteger(n_cl));
   SET_VECTOR_ELT(out, 10, Rf_ScalarInteger(nested_df));
   SEXP keep_sexp = PROTECT(Rf_allocVector(LGLSXP, static_cast<R_xlen_t>(n)));
-  for (size_t i = 0; i < n; ++i) LOGICAL(keep_sexp)[i] = (keep_row[i] && w_prior[i] > 0.0) ? TRUE : FALSE;
+  if (na == n && !fixef_rm_perfect) {
+    for (size_t i = 0; i < n; ++i) LOGICAL(keep_sexp)[i] = TRUE;
+  } else {
+    for (size_t i = 0; i < n; ++i) LOGICAL(keep_sexp)[i] = (keep_row[i] && w_prior[i] > 0.0) ? TRUE : FALSE;
+  }
   SET_VECTOR_ELT(out, 11, keep_sexp);
   SET_VECTOR_ELT(out, 12, Rf_ScalarReal(loglik));
 
@@ -1938,7 +1988,7 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
 static const R_CallMethodDef CallEntries[] = {
   {"dbreg_fe_demean_cpp",     (DL_FUNC) &dbreg_fe_demean_cpp,     7},
   {"dbreg_fe_meat_cpp",       (DL_FUNC) &dbreg_fe_meat_cpp,       4},
-  {"dbreg_glm_hdfe_irls_cpp", (DL_FUNC) &dbreg_glm_hdfe_irls_cpp, 12},
+  {"dbreg_glm_hdfe_irls_cpp", (DL_FUNC) &dbreg_glm_hdfe_irls_cpp, 13},
   {NULL, NULL, 0}
 };
 

@@ -18,7 +18,7 @@
 #'   DuckDB connections. Default `TRUE`.
 #' - `dbreg.local_solver_max_bytes`: Maximum estimated scan bytes for the local
 #'   C++ HDFE solver before falling back to SQL AP. Default `2.5e9`.
-#' - `dbreg.threads`: Number of OpenMP threads for the local C++ solver. Default `4L`.
+#' - `dbreg.threads`: Number of OpenMP threads for the local C++ solver. Default `2L`.
 #' - `dbreg.fe_max_iter`: Maximum PCG / MAP iterations for the local C++ HDFE
 #'   solver. Default `10000L`.
 #' - `dbreg.ap_tol`: Convergence tolerance, i.e. the largest absolute

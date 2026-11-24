@@ -827,10 +827,15 @@ dbreg_alternating_projections = function(
     if (use_windows) {
       window_sql = sql_ap_window_sweeps(cur_table, c(id_cols, "__w"), tilde_names, fe, cycles)
       if (identical(backend, "spark")) {
+        prev_table = cur_table
         next_table = temp_table_name(paste0("dbreg_ap_s", iter, "_", seed), backend)
         created_tables = c(created_tables, next_table)
-        create_temp_table_as(conn, next_table, window_sql, backend)
+        materialized = create_temp_table_as(conn, next_table, window_sql, backend)
         cur_table = next_table
+        if (isTRUE(materialized) && !identical(prev_table, cur_table)) {
+          drop_table_if_exists(conn, prev_table, backend)
+          created_tables = setdiff(created_tables, prev_table)
+        }
       } else {
         create_temp_table_as(conn, alt_table, window_sql, backend)
         drop_table_if_exists(conn, cur_table, backend)
@@ -914,7 +919,7 @@ dbreg_alternating_projections = function(
     ").\n\n",
     "Options:\n",
     "  - Increase tolerance: options(dbreg.ap_tol = 1e-7)\n",
-    "  - Increase iterations: options(dbreg.ap_max_iter = 500)\n",
+    "  - Increase iterations: options(dbreg.ap_max_iter = 2000)\n",
     "  - Use strategy = 'mundlak' (single-pass CRE estimator, no iteration needed)\n",
     "See ?`dbreg-options` for details.",
     call. = FALSE
@@ -938,11 +943,11 @@ choose_strategy = function(inputs) {
     }
     backend = detect_backend(conn)[["name"]]
 
-    # Fast 4096-row prefix probe for large tables (when !verbose):
+    # Fast 4096-row prefix probe for large tables:
     # avoids full-table COUNT(*) + SELECT DISTINCT scans on both highly compressible
     # tables (pooled-ols, repeated-cells, TPC-H) and non-compressible tables (nyc-taxi).
     sample_df = inputs[["sample_df"]]
-    if (!verbose && !is.null(sample_df) && nrow(sample_df) >= 256L) {
+    if (!is.null(sample_df) && nrow(sample_df) >= 256L) {
       cols_expr = paste(key_cols, collapse = ", ")
       prefix_inner = sql_limit(glue("SELECT {cols_expr} {from_statement}"), 4096L, backend)
       prefix_sql = glue(
@@ -961,7 +966,7 @@ choose_strategy = function(inputs) {
             attr(comp_rat, "comp_size") = compress_nmax + 1
             return(comp_rat)
           }
-          if (pre_ratio <= min(compress_ratio * 0.5, 0.25)) {
+          if (identical(backend, "duckdb") && pre_ratio <= min(compress_ratio * 0.5, 0.25)) {
             inputs[["compress_prefix_fastpath"]] = TRUE
             comp_rat = pre_ratio
             attr(comp_rat, "comp_size") = g_pre
@@ -1001,9 +1006,9 @@ choose_strategy = function(inputs) {
       n_groups_fe = NA_integer_
     }
 
-    # count unique keys over regressors + FEs (bounded by cap + 1 unless verbose)
+    # count unique keys over regressors + FEs (bounded by cap + 1)
     n_groups_total = tryCatch(
-      count_distinct_tuples(key_cols, limit_cap = if (verbose) NULL else cap),
+      count_distinct_tuples(key_cols, limit_cap = cap),
       error = function(e) NA_integer_
     )
 
@@ -1040,9 +1045,11 @@ choose_strategy = function(inputs) {
     if (verbose) {
       message(sprintf("[%s] Auto strategy:", tag))
     }
-    if (!verbose && isTRUE(any_continuous) && length(fe) == 0) {
+    if (isTRUE(any_continuous) && length(fe) == 0) {
+      if (verbose) message("        - continuous variables detected")
       chosen_strategy = "moments"
-    } else if (!verbose && isTRUE(inputs[["truly_continuous"]]) && length(fe) >= 1) {
+    } else if (isTRUE(inputs[["truly_continuous"]]) && length(fe) >= 1) {
+      if (verbose) message("        - continuous regressors with FE detected")
       chosen_strategy = "demean"
     } else {
       est_cr = tryCatch(estimate_compression(), error = function(e) {

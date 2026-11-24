@@ -208,7 +208,6 @@ execute_local_hdfe_cpp = function(inputs, xvars_sql, xvar_names) {
       length(fe) < 2L ||
       isTRUE(inputs[["sql_only"]]) ||
       isTRUE(inputs[["data_only"]]) ||
-      isTRUE(inputs[["verbose"]]) ||
       !is.null(getOption("dbreg.ap_method")) ||
       !is.null(getOption("dbreg.ap_max_iter")) ||
       !is.null(getOption("dbreg.ap_tol")) ||
@@ -224,10 +223,22 @@ execute_local_hdfe_cpp = function(inputs, xvars_sql, xvar_names) {
   ncols_fetch = 1L + length(xvar_names) + length(fe) + (!is.null(weights)) + (!is.null(cluster_var))
   mem_budget = getOption("dbreg.local_solver_max_bytes", 2.5e9)
   n_total_est = inputs[["n_total_est"]]
-  if (!is.null(n_total_est) && is.finite(n_total_est)) {
-    if (n_total_est < 1 || n_total_est * ncols_fetch * 8 > mem_budget) {
+  if (is.null(n_total_est) || !is.finite(n_total_est)) {
+    cnt_df = tryCatch(
+      dbGetQuery(conn, paste("SELECT CAST(COUNT(*) AS BIGINT) AS n", from_statement)),
+      error = function(e) NULL
+    )
+    if (is.null(cnt_df) || nrow(cnt_df) != 1L) {
       return(NULL)
     }
+    n_total_est = as.numeric(cnt_df[["n"]])
+    inputs[["n_total_est"]] = n_total_est
+  }
+  if (!is.finite(n_total_est) || n_total_est < 1 || n_total_est * ncols_fetch * 8 > mem_budget) {
+    return(NULL)
+  }
+  if (isTRUE(inputs[["verbose"]])) {
+    message("[dbreg] Using local C++ HDFE solver")
   }
 
   all_vars = c(yvar, xvar_names)
@@ -247,8 +258,8 @@ execute_local_hdfe_cpp = function(inputs, xvars_sql, xvar_names) {
     return(NULL)
   }
   n_total = as.numeric(nrow(df))
-  threads = as.integer(getOption("dbreg.threads", 4L))
-  if (!is.finite(threads) || threads < 1L) threads = 4L
+  threads = as.integer(getOption("dbreg.threads", 2L))
+  if (!is.finite(threads) || threads < 1L) threads = 2L
 
   tol = getOption("dbreg.ap_tol", 1e-10)
   max_iter = as.integer(getOption("dbreg.fe_max_iter", 10000L))
@@ -355,13 +366,15 @@ execute_1fe_moments_fast = function(inputs, xvars_sql, xvar_names) {
       !identical(vcov_type_req, "iid") ||
       isTRUE(inputs[["sql_only"]]) ||
       isTRUE(inputs[["data_only"]]) ||
-      isTRUE(inputs[["verbose"]]) ||
       isTRUE(inputs[["has_extreme_offset"]]) ||
       !is.null(getOption("dbreg.ap_method")) ||
       !is.null(getOption("dbreg.ap_max_iter")) ||
       !is.null(getOption("dbreg.ap_tol")) ||
       !is.null(getOption("dbreg.ap_batch_size"))) {
     return(NULL)
+  }
+  if (isTRUE(inputs[["verbose"]])) {
+    message("[dbreg] Using 1-FE moments fast path")
   }
   yvar = inputs[["yvar"]]
   w_col = inputs[["weights"]]
@@ -523,7 +536,7 @@ execute_1fe_moments_fast = function(inputs, xvars_sql, xvar_names) {
       }
     }
     sum_wy_raw = as.numeric(df_raw[["sum_wy_raw"]])
-    tss_total = as.numeric(df_raw[["r_1_1"]]) - (sum_wy_raw^2) / sum_w
+    tss_total = max(0, as.numeric(df_raw[["r_1_1"]]) - (sum_wy_raw^2) / sum_w)
   }
 
   fit = fit_ols(cross, yvar, xvar_names, drop_collinear = TRUE, verbose = FALSE)
@@ -586,7 +599,6 @@ execute_cell_moments_fast = function(inputs, xvars_sql, xvar_names) {
       !vcov_type_req %in% c("iid", "cluster") ||
       isTRUE(inputs[["sql_only"]]) ||
       isTRUE(inputs[["data_only"]]) ||
-      isTRUE(inputs[["verbose"]]) ||
       isTRUE(inputs[["has_extreme_offset"]]) ||
       !is.null(getOption("dbreg.ap_method")) ||
       !is.null(getOption("dbreg.ap_max_iter")) ||
@@ -610,9 +622,9 @@ execute_cell_moments_fast = function(inputs, xvars_sql, xvar_names) {
   from_statement = inputs[["from_statement"]]
   group_cols = unique(c(fe, cluster_var))
   group_expr = paste(group_cols, collapse = ", ")
-  default_cap = if (identical(backend, "spark")) 200000L else 15000L
+  default_cap = if (identical(backend, "spark")) 50000L else 15000L
   c_max = if (is.null(inputs[["compress_nmax"]])) default_cap else as.integer(min(inputs[["compress_nmax"]], default_cap))
-  max_ratio = if (identical(backend, "spark")) 0.85 else 0.50
+  max_ratio = if (identical(backend, "spark")) 0.50 else 0.50
   n_total_est = inputs[["n_total_est"]]
   cell_cap = if (!is.null(n_total_est) && is.finite(n_total_est)) {
     min(default_cap, as.integer(floor(max_ratio * n_total_est)), c_max)
@@ -630,10 +642,25 @@ execute_cell_moments_fast = function(inputs, xvars_sql, xvar_names) {
       " FROM (", sql_limit(paste("SELECT", group_expr, from_statement), 4096L, backend), ") s) t"
     )
     g_probe = tryCatch(as.numeric(dbGetQuery(conn, probe_sql)[["g"]]), error = function(e) NA_real_)
-    probe_max = if (identical(backend, "spark")) 4090L else 2048L
-    if (!is.finite(g_probe) || g_probe > probe_max) {
+    if (!is.finite(g_probe) || g_probe > 2048L) {
       return(NULL)
     }
+    # On remote Spark/Databricks, verify total distinct cells <= cell_cap using
+    # a 1-integer COUNT(*) before pulling wide COVAR_POP columns over ODBC.
+    if (identical(backend, "spark")) {
+      cnt_sql = paste0(
+        "SELECT CAST(COUNT(*) AS BIGINT) AS g FROM (",
+        sql_limit(paste("SELECT 1 AS __one", from_statement, "GROUP BY", group_expr), cell_cap + 1L, backend),
+        ") _cg"
+      )
+      g_tot = tryCatch(as.numeric(dbGetQuery(conn, cnt_sql)[["g"]]), error = function(e) NA_real_)
+      if (!is.finite(g_tot) || g_tot < 1 || g_tot > cell_cap) {
+        return(NULL)
+      }
+    }
+  }
+  if (isTRUE(inputs[["verbose"]])) {
+    message("[dbreg] Using cell-moments fast path")
   }
 
   mean_cols = paste0("__cm_", seq_len(m))
@@ -1233,7 +1260,12 @@ execute_compress_strategy = function(inputs) {
     exec_sql = sql_limit(query_string, c_cap + 1L, detect_backend(conn)[["name"]])
   }
   compressed_dat = decode_compressed_moments(dbGetQuery(conn, exec_sql))
-  if (prefix_guarded && nrow(compressed_dat) > as.integer(inputs[["compress_nmax"]])) {
+  nobs_orig = sum(compressed_dat[["n"]])
+  nobs_comp = nrow(compressed_dat)
+  compression_ratio = nobs_comp / max(nobs_orig, 1)
+  if (prefix_guarded &&
+      (nobs_comp > as.integer(inputs[["compress_nmax"]]) ||
+       (!is.null(inputs[["compress_ratio"]]) && compression_ratio > inputs[["compress_ratio"]]))) {
     inputs[["compress_prefix_fastpath"]] = FALSE
     if (length(fe) > 0L) {
       return(execute_demean_strategy(inputs))
@@ -1241,9 +1273,6 @@ execute_compress_strategy = function(inputs) {
       return(execute_moments_strategy(inputs))
     }
   }
-  nobs_orig = sum(compressed_dat[["n"]])
-  nobs_comp = nrow(compressed_dat)
-  compression_ratio = nobs_comp / max(nobs_orig, 1)
 
   if (verbose && compression_ratio > 0.8) {
     warning(paste0(

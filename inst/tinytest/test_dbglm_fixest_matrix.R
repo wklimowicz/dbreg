@@ -109,3 +109,74 @@ expect_equal(nobs(db_na_ok), 197)
 # 5. P1: Intercept-only y ~ 1 cleanly rejected by formula parser (matching dbreg)
 # ---------------------------------------------------------------------------
 expect_error(dbglm(y_bin ~ 1, data = df_disc, family = binomial("logit")), "No regressors")
+
+# ---------------------------------------------------------------------------
+# Audit Round 1 Regression Tests
+# ---------------------------------------------------------------------------
+
+# 1. Reserved-word offset column ("offset") restored & used in predict.dbglm()
+df_off = data.frame(
+  y = rpois(200, lambda = exp(0.3 + 0.4 * rnorm(200))),
+  x = rnorm(200),
+  offset = rnorm(200, 0, 0.2)
+)
+fit_off = dbglm(y ~ x, data = df_off, family = poisson(), offset = "offset")
+ref_off = stats::glm(y ~ x + offset(offset), data = df_off, family = poisson())
+expect_equal(fit_off[["offset"]], "offset", info = "reserved-word offset name restored")
+expect_equal(
+  predict(fit_off, newdata = df_off[1:10, ], type = "link"),
+  unname(predict(ref_off, newdata = df_off[1:10, ], type = "link")),
+  tolerance = 1e-6,
+  info = "predict.dbglm includes reserved-word offset"
+)
+
+# 2. logLik.dbglm() must NOT fall back to -0.5 * deviance for Poisson/Gaussian
+fake_pois = fit_off
+fake_pois[["loglik"]] = NA_real_
+expect_true(is.na(as.numeric(logLik(fake_pois))), info = "Poisson logLik returns NA when unavailable")
+
+# 3. Explicit strategy overrides and data_only = TRUE with moments
+df_r1 = data.frame(
+  y_pois = df_disc$y_pois,
+  x1 = df_disc$x1,
+  fe1 = rep(1:10, length.out = nrow(df_disc)),
+  fe2 = rep(1:8, each = nrow(df_disc) / 8L)
+)
+expect_error(
+  dbglm(y_pois ~ x1 | fe1, data = df_r1, family = poisson(), strategy = "moments"),
+  "does not support fixed effects",
+  info = "moments with FE errors clearly"
+)
+expect_error(
+  dbglm(y_pois ~ x1, data = df_r1, family = gaussian(), strategy = "compress"),
+  "requires an IID non-Gaussian GLM",
+  info = "compress with Gaussian errors clearly"
+)
+expect_error(
+  dbglm(y_pois ~ x1, data = df_r1, family = poisson(), strategy = "moments", data_only = TRUE),
+  "data_only = TRUE is not supported",
+  info = "moments with data_only errors clearly"
+)
+fit_dem = dbglm(y_pois ~ x1 | fe1, data = df_r1, family = poisson(), strategy = "demean")
+expect_equal(fit_dem[["strategy"]], "demean", info = "explicit strategy='demean' does not silently compress")
+
+# 4. dbglm_control() wired & null.deviance populated in strategy = "moments"
+fit_mom = dbglm(
+  y_pois ~ x1, data = df_r1, family = poisson(), strategy = "moments",
+  control = dbglm_control(glm_tol = 1e-9, score_tol = 1e-9, step_max_halvings = 10L)
+)
+ref_mom = stats::glm(y_pois ~ x1, data = df_r1, family = poisson())
+expect_true(is.finite(fit_mom[["null.deviance"]]), info = "moments populates null.deviance")
+expect_equal(fit_mom[["null.deviance"]], ref_mom$null.deviance, tolerance = 1e-6, info = "moments null.deviance matches glm")
+
+# 5. verbose = TRUE still uses fast paths on 2-FE DuckDB (no silent slowdown)
+expect_message(
+  dbreg(y_pois ~ x1 | fe1 + fe2, data = df_r1, strategy = "demean", verbose = TRUE),
+  "cell-moments fast path",
+  info = "verbose=TRUE uses cell-moments fast path when applicable"
+)
+expect_message(
+  dbreg(y_pois ~ x1 | fe1 + fe2, data = df_r1, strategy = "demean", vcov = "hc1", verbose = TRUE),
+  "local C\\+\\+ HDFE solver",
+  info = "verbose=TRUE uses local C++ HDFE solver for HC1 2-FE"
+)

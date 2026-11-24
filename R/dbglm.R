@@ -468,13 +468,13 @@ execute_dbglm_fit = function(inputs, xvars_sql, xvar_names) {
   }
 
   # 3. Row-level C++17 / OpenMP HDFE-IRLS solver
-  x_cols = paste0("__x", seq_along(xvar_names))
-  fe_cols = paste0("__fe", seq_along(fe))
+  x_cols = if (length(xvar_names)) paste0("__x", seq_along(xvar_names)) else character(0)
+  fe_cols = if (length(fe)) paste0("__fe", seq_along(fe)) else character(0)
   cast_dbl = function(x) sql_cast_double(x, conn)
   sel = c(
     paste0(cast_dbl(yvar), " AS __y"),
-    sprintf("%s AS %s", vapply(xvars_sql, cast_dbl, character(1)), x_cols),
-    if (length(fe)) sprintf("%s AS %s", fe, fe_cols),
+    if (length(x_cols)) sprintf("%s AS %s", vapply(xvars_sql, cast_dbl, character(1)), x_cols),
+    if (length(fe_cols)) sprintf("%s AS %s", fe, fe_cols),
     if (!is.null(weights)) paste0(cast_dbl(weights), " AS __w"),
     if (!is.null(offset)) paste0(cast_dbl(offset), " AS __off"),
     if (!is.null(cluster_var)) paste0(cluster_var, " AS __cl")
@@ -492,7 +492,7 @@ execute_dbglm_fit = function(inputs, xvars_sql, xvar_names) {
     stop("[dbglm] No observations in estimation sample.", call. = FALSE)
   }
 
-  x_list = unname(as.list(df[x_cols]))
+  x_list = if (length(x_cols)) unname(as.list(df[x_cols])) else list()
   all_x_names = xvar_names
   if (intercept && length(fe) == 0L) {
     x_list = c(list(rep(1.0, nrow(df))), x_list)
@@ -563,14 +563,14 @@ execute_dbglm_compress = function(inputs, xvars_sql, xvar_names, threads = 2L) {
     as.numeric(isTRUE(inputs[["intercept"]]) || length(fe) > 0L)
   ))
 
-  x_cols = paste0("__x", seq_along(xvar_names))
+  x_cols = if (length(xvar_names)) paste0("__x", seq_along(xvar_names)) else character(0)
   fe_cols = if (length(fe)) paste0("__fe", seq_along(fe)) else character(0)
   cast_dbl = function(x) sql_cast_double(x, conn)
 
   base_select = c(
     paste0(cast_dbl(yvar), " AS __y_in"),
-    sprintf("%s AS %s", vapply(xvars_sql, cast_dbl, character(1)), x_cols),
-    if (length(fe)) sprintf("%s AS %s", fe, fe_cols),
+    if (length(x_cols)) sprintf("%s AS %s", vapply(xvars_sql, cast_dbl, character(1)), x_cols),
+    if (length(fe_cols)) sprintf("%s AS %s", fe, fe_cols),
     if (!is.null(weights)) paste0(cast_dbl(weights), " AS __w_in")
   )
   group_cols = c(x_cols, fe_cols)
@@ -943,16 +943,6 @@ execute_dbglm_sql_moments = function(inputs, xvars_sql, xvar_names) {
     delta[kept_names] = as.numeric(sol[["betahat"]])
 
     max_score = if (length(kept_names)) max(abs(g_vec[match(kept_names, all_x_names)])) else 0.0
-    max_db = max(abs(delta) / (1.0 + abs(beta)))
-    if (it > 1L && is.finite(dev_old)) {
-      rel_prev = abs(dev_cur - dev_old) / (0.1 + abs(dev_cur))
-      if ((rel_prev < tol && max_db < sqrt(tol)) || (max_score <= score_tol && max_db < sqrt(tol))) {
-        beta = beta + delta
-        dev_old = dev_cur
-        converged = TRUE
-        break
-      }
-    }
 
     # Backtracking line search from current beta (guarantees monotone deviance decrease)
     step_scale = 1.0

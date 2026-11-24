@@ -1638,7 +1638,7 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
     double inner_tol = (K > 0) ? std::max(std::min(fe_tol, tol * 1e-3), std::min(1e-5, rel_change * rel_change)) : fe_tol;
 
     std::memcpy(Y_work.data(), z_resid.data(), na * sizeof(double));
-    std::memcpy(Y_work.data() + na, X.data(), na * P * sizeof(double));
+    if (P > 0) std::memcpy(Y_work.data() + na, X.data(), na * P * sizeof(double));
     if (K > 0) {
       build_inv_weights(na, codes, sizes, W_irls.data(), h, inv_h);
       int inner_it = 0;
@@ -1877,7 +1877,7 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
     if ((rel_change < tol && max_db < tol * 10.0) || (max_score <= score_tol && max_db < tol * 10.0)) {
       // Re-evaluate X_tilde and Fisher information A = X_tilde^T W_irls X_tilde at the final converged W_irls
       std::memcpy(Y_work.data(), z_resid.data(), na * sizeof(double));
-      std::memcpy(Y_work.data() + na, X.data(), na * P * sizeof(double));
+      if (P > 0) std::memcpy(Y_work.data() + na, X.data(), na * P * sizeof(double));
       if (K > 0) {
         build_inv_weights(na, codes, sizes, W_irls.data(), h, inv_h);
         int inner_it = 0;

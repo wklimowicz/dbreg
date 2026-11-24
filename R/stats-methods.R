@@ -283,6 +283,7 @@ predict.dbreg = function(
 #' @param ... Additional arguments (currently unused, except to capture
 #'   superseded arguments).
 #' @inherit coef.dbreg examples
+#' @md
 #' @export
 vcov.dbreg = function(object, fe = FALSE, ...) {
   dots = list(...)

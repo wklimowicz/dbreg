@@ -7,10 +7,10 @@
 \method{vcov}{dbreg}(object, fe = FALSE, ...)
 }
 \arguments{
-\item{object}{A `dbreg` object.}
+\item{object}{A \code{dbreg} object.}
 
 \item{fe}{Include covariance rows and columns for explicit fixed effects?
-Default is `FALSE`, matching [coef()].}
+Default is \code{FALSE}, matching \code{\link[=coef]{coef()}}.}
 
 \item{...}{Additional arguments (currently unused, except to capture
 superseded arguments).}

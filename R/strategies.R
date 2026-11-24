@@ -752,8 +752,9 @@ execute_cell_moments_fast = function(inputs, xvars_sql, xvar_names) {
   }
   # Guard against catastrophic cancellation on extreme uncentered offsets
   col_max = apply(abs(Y_raw), 2L, max)
-  col_sd = sqrt(pmax(diag(W_within), 0) / n_total + apply(Y_raw, 2L, stats::var) + 1e-30)
-  if (any(col_max > 1e5 * col_sd)) {
+  col_var_between = if (nrow(Y_raw) > 1L) apply(Y_raw, 2L, stats::var) else rep(0.0, ncol(Y_raw))
+  col_sd = sqrt(pmax(diag(W_within), 0) / n_total + col_var_between + 1e-30)
+  if (any(!is.finite(col_sd) | col_max > 1e5 * col_sd)) {
     return(NULL)
   }
 

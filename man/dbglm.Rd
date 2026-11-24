@@ -66,72 +66,52 @@ note the use of single quotes.
 Ignored if either \code{table} or \code{data} is provided.
 }}
 
-\item{family}{A [stats::family] object (`poisson()`, `binomial()`,
-`binomial("probit")`, `binomial("cloglog")`, `gaussian()`),
-family function, or character string (`"poisson"`, `"binomial"`, `"logit"`,
-`"probit"`, `"cloglog"`, `"gaussian"`).}
+\item{family}{A \link[stats:family]{stats::family} object (\code{poisson()}, \code{binomial()},
+\code{binomial("probit")}, \code{binomial("cloglog")}, \code{gaussian()}),
+family function, or character string (\code{"poisson"}, \code{"binomial"}, \code{"logit"},
+\code{"probit"}, \code{"cloglog"}, \code{"gaussian"}).}
 
 \item{weights}{Character string specifying the column name to use as weights,
 or NULL (default) for unweighted regression. Weights must be non-negative;
 rows with zero weight are dropped. Weighted regressions support \code{"iid"},
 \code{"hc1"}, and clustered SEs, and are compatible with all strategies.}
 
-\item{offset}{Optional character column name or one-sided formula (`~offset_col`)
+\item{offset}{Optional character column name or one-sided formula (\code{~offset_col})
 specifying an offset with coefficient fixed to 1.}
 
-\item{vcov}{Character string or formula denoting the desired type of variance-
-covariance correction / standard errors. Options are \code{"iid"} (default),
-\code{"hc1"} (heteroskedasticity-consistent), or a one-sided formula like
-\code{~cluster_var} for cluster-robust standard errors. Note that \code{"hc1"} and
-clustered SEs require a second pass over the data unless
-\code{strategy = "compress"} to construct the residuals.}
+\item{vcov}{Character string (\code{"iid"}, \code{"hc1"}, \code{"hetero"}) or one-sided
+cluster formula (\code{~cluster_var}). Note that \code{strategy = "compress"} requires
+\code{vcov = "iid"}.}
 
 \item{cluster}{Optional. Provides an alternative way to specify
 cluster-robust standard errors (i.e., instead of \code{vcov = ~cluster_var}).
 Either a one-sided formula (e.g., \code{~firm}) or character string giving the
 variable name. Only single-variable clustering is currently supported.}
 
-\item{ssc}{Character string controlling the small-sample correction for
-clustered standard errors. Options are \code{"full"} (default) or \code{"nested"}.
-With \code{"full"}, all parameters (including fixed effect dummies) are counted
-in K for the CR1 correction. With \code{"nested"}, fixed effects that are nested
-within the cluster variable are excluded from K, matching the default
-behavior of \code{fixest::feols}. Only applies to \code{"compress"} and \code{"demean"}
-strategies (Mundlak uses explicit group mean regressors, not FE dummies).
-This distinction only matters for small samples. For large datasets
-(\code{dbreg}'s target use case), the difference is negligible and hence we
-default to the simple \code{"full"} option.}
+\item{ssc}{Small-sample correction: \code{"nested"} (default), \code{"full"}, \code{"none"},
+or a \code{fixest::ssc()} list.}
 
-\item{fixef_rm}{Fixed-effect separation policy: `"none"` (default) or
-`"perfect_fit"` (drops separated FE groups with zero outcome sum in Poisson
+\item{fixef_rm}{Fixed-effect separation policy: \code{"none"} (default) or
+\code{"perfect_fit"} (drops separated FE groups with zero outcome sum in Poisson
 or all-0/all-1 outcome in Binomial, plus iteratively separated observations).}
 
-\item{strategy}{Execution strategy: `"auto"` (default), `"compress"`
-(1-query SQL sufficient-statistic cell grouping + C++ HDFE-IRLS), `"demean"`
-(C++17 / OpenMP HDFE-IRLS), or `"moments"` (0-FE SQL sufficient-statistic IRLS).}
+\item{strategy}{Execution strategy: \code{"auto"} (default), \code{"compress"}
+(1-query SQL sufficient-statistic cell grouping + C++ HDFE-IRLS), \code{"demean"}
+(C++17 / OpenMP HDFE-IRLS), or \code{"moments"} (0-FE SQL sufficient-statistic IRLS).}
 
-\item{compress_ratio, compress_nmax}{Numeric(s). Parameters that help to
-determine the acceleration \code{strategy} under the default \code{"auto"} option.
-\itemize{
-\item \code{compress_ratio} defines the compression ratio threshold, i.e. numeric
-in the range \verb{[0,1]} defining the minimum acceptable compressed versus
-the original data size. Default value of \code{NULL} means that the threshold
-will be automatically determined based on some internal heuristic
-(e.g., 0.01 for models without fixed effects).
-\item \code{compress_nmax} defines the maximum allowable size (in rows) of the
-compressed dataset that can be serialized into R. Pays heed to the idea
-that big data serialization can be costly (esp. for remote databases),
-even if we have achieved good compression on top of the original dataset.
-Default value is 1e6 (i.e., a million rows).
-}
+\item{compress_ratio}{Maximum compressed-cell ratio (cells / original rows)
+under \code{strategy = "auto"} (default \code{0.85} when \code{NULL}).}
 
-See the Acceleration Strategies section below for further details.}
+\item{compress_nmax}{Maximum number of compressed cells before falling back
+from \code{strategy = "compress"} (default \code{250000L}; capped at \code{300000L} on
+DuckDB and \code{50000L} on remote backends).}
 
-\item{tol}{Outer IRLS convergence tolerance (default `1e-8`).}
+\item{tol}{Outer IRLS convergence tolerance (default \code{1e-8}).}
 
-\item{max_iter}{Maximum outer IRLS iterations (default `100L`).}
+\item{max_iter}{Maximum outer IRLS iterations (default \code{100L}).}
 
-\item{control}{Optional control list from [dbglm_control()].}
+\item{control}{Optional control list from \code{\link[=dbglm_control]{dbglm_control()}}. Explicit \code{tol}
+and \code{max_iter} arguments override the corresponding fields in \code{control}.}
 
 \item{sql_only}{Logical indicating whether only the underlying compression
 SQL query should be returned (i.e., no computation will be performed).
@@ -156,11 +136,11 @@ by supplying \code{verbose = TRUE}, or set globally via
 superseded arguments for backwards compatibility.}
 }
 \value{
-An object of class `c("dbglm", "dbreg")`.
+An object of class \code{c("dbglm", "dbreg")}.
 }
 \description{
-Estimates Poisson (log-link / PPML), Binomial (logit-link), or Gaussian
-(identity-link) generalized linear models with optional high-dimensional
-fixed effects on a database connection (DuckDB, Apache Spark / Databricks,
-Postgres, etc.) or in-memory data frame.
+Estimates Poisson (log-link / PPML), Binomial (logit, probit, or cloglog link),
+or Gaussian (identity-link) generalized linear models with optional
+high-dimensional fixed effects on a database connection (DuckDB, Apache Spark /
+Databricks, Postgres, etc.) or in-memory data frame.
 }

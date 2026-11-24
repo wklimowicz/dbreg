@@ -1010,9 +1010,18 @@ drop_table_if_exists = function(conn, table_name, backend) {
     sql = glue("IF OBJECT_ID('tempdb..{table_name}') IS NOT NULL DROP TABLE {table_name}")
     tryCatch(dbExecute(conn, sql), error = function(e) NULL)
   } else if (backend == "spark") {
-    tryCatch(dbExecute(conn, glue("UNCACHE TABLE IF EXISTS {table_name}")), error = function(e) NULL)
-    tryCatch(dbExecute(conn, glue("DROP VIEW IF EXISTS {table_name}")), error = function(e) NULL)
-    tryCatch(dbExecute(conn, glue("DROP TEMPORARY TABLE IF EXISTS {table_name}")), error = function(e) NULL)
+    cap_key = spark_conn_cap_key(conn)
+    supports_temp_table = .dbreg_spark_temp_caps[[cap_key]]
+    if (identical(supports_temp_table, TRUE)) {
+      tryCatch(dbExecute(conn, glue("DROP TEMPORARY TABLE IF EXISTS {table_name}")), error = function(e) NULL)
+    } else if (identical(supports_temp_table, FALSE)) {
+      tryCatch(dbExecute(conn, glue("UNCACHE TABLE IF EXISTS {table_name}")), error = function(e) NULL)
+      tryCatch(dbExecute(conn, glue("DROP VIEW IF EXISTS {table_name}")), error = function(e) NULL)
+    } else {
+      tryCatch(dbExecute(conn, glue("UNCACHE TABLE IF EXISTS {table_name}")), error = function(e) NULL)
+      tryCatch(dbExecute(conn, glue("DROP VIEW IF EXISTS {table_name}")), error = function(e) NULL)
+      tryCatch(dbExecute(conn, glue("DROP TEMPORARY TABLE IF EXISTS {table_name}")), error = function(e) NULL)
+    }
   } else {
     sql = glue("DROP TABLE IF EXISTS {table_name}")
     tryCatch(dbExecute(conn, sql), error = function(e) NULL)

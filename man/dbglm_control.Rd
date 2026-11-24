@@ -16,19 +16,19 @@ dbglm_control(
 )
 }
 \arguments{
-\item{glm_tol}{Relative deviance convergence tolerance (default `1e-8`).}
+\item{glm_tol}{Relative deviance convergence tolerance (default \code{1e-8}).}
 
-\item{score_tol}{Score convergence tolerance (default `1e-8`).}
+\item{score_tol}{Score convergence tolerance (default \code{1e-8}).}
 
-\item{glm_max_iter}{Maximum number of outer IRLS iterations (default `100L`).}
+\item{glm_max_iter}{Maximum number of outer IRLS iterations (default \code{100L}).}
 
-\item{step_max_halvings}{Maximum number of step-halvings per IRLS step (default `25L`).}
+\item{step_max_halvings}{Maximum number of step-halvings per IRLS step (default \code{25L}).}
 
-\item{collin_tol}{Collinearity pivoted-Cholesky/QR tolerance (default `1e-10`).}
+\item{collin_tol}{Collinearity pivoted-Cholesky/QR tolerance (default \code{1e-10}).}
 
-\item{fe_tol}{Inner fixed-effect demeaning tolerance (default `1e-10`).}
+\item{fe_tol}{Inner fixed-effect demeaning tolerance (default \code{getOption("dbreg.ap_tol", 1e-10)}).}
 
-\item{fe_max_iter}{Maximum inner fixed-effect solver iterations (default `1000L`).}
+\item{fe_max_iter}{Maximum inner fixed-effect solver iterations (default \code{1000L}).}
 
 \item{...}{Additional control parameters (accepted for compatibility).}
 }

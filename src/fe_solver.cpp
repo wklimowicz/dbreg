@@ -372,7 +372,7 @@ static bool schur_pcg_demean(
     head.assign(G_big + 1, 0);
     for (size_t i = 0; i < n; ++i) head[c_big[i] + 1]++;
     int64_t est_pairs = 0;
-    const int64_t pair_cap = std::min<int64_t>(350000000LL, static_cast<int64_t>(n) * 20LL);
+    const int64_t pair_cap = std::min<int64_t>(250000000LL, static_cast<int64_t>(n) * 20LL);
     for (size_t g = 0; g < G_big; ++g) {
       int64_t dg = head[g + 1];
       int64_t t = std::min<int64_t>(dg * static_cast<int64_t>(R), static_cast<int64_t>(G_rest));
@@ -390,8 +390,10 @@ static bool schur_pcg_demean(
   std::vector<int32_t> S_j;
   std::vector<double> S_x;
   std::vector<double> inv_d_rest(G_rest, 0.0);
+  std::vector<double> d_orig_rest(G_rest, 0.0);
   for (size_t r = 0; r < R; ++r) {
     std::copy(inv_h[rest_k[r]].begin(), inv_h[rest_k[r]].end(), inv_d_rest.begin() + rest_off[r]);
+    std::copy(h[rest_k[r]].begin(), h[rest_k[r]].end(), d_orig_rest.begin() + rest_off[r]);
   }
 
   if (use_dense_csr) {
@@ -557,16 +559,29 @@ static bool schur_pcg_demean(
       }
     }
 
-    // 4. Compress S_dense into CSR (S_p, S_j, S_x) and update preconditioner to exact Schur diagonal
-    S_p.assign(G_rest + 1, 0);
+    // 4. Compress S_dense into CSR (S_p, S_j, S_x), zeroing nested/redundant nullspace rows
+    std::vector<uint8_t> is_null(G_rest, 0);
     for (size_t u = 0; u < G_rest; ++u) {
       double d_uu = S_dense[u * G_rest + u];
-      if (d_uu > 1e-12) inv_d_rest[u] = 1.0 / d_uu;
-      const double* row_u = S_dense.data() + u * G_rest;
-      for (size_t v = 0; v < G_rest; ++v) {
-        if (std::abs(row_u[v]) > 1e-14) {
-          S_j.push_back(static_cast<int32_t>(v));
-          S_x.push_back(row_u[v]);
+      if (d_uu <= 1e-12 * std::max(d_orig_rest[u], 1e-300)) {
+        is_null[u] = 1;
+        inv_d_rest[u] = 0.0;
+      } else {
+        inv_d_rest[u] = 1.0 / d_uu;
+      }
+    }
+    S_p.assign(G_rest + 1, 0);
+    for (size_t u = 0; u < G_rest; ++u) {
+      if (!is_null[u]) {
+        const double* row_u = S_dense.data() + u * G_rest;
+        double su = std::sqrt(std::max(d_orig_rest[u], 1e-300));
+        for (size_t v = 0; v < G_rest; ++v) {
+          if (is_null[v]) continue;
+          double thresh = 1e-15 * su * std::sqrt(std::max(d_orig_rest[v], 1e-300));
+          if (std::abs(row_u[v]) > thresh) {
+            S_j.push_back(static_cast<int32_t>(v));
+            S_x.push_back(row_u[v]);
+          }
         }
       }
       S_p[u + 1] = static_cast<int32_t>(S_j.size());
@@ -588,6 +603,7 @@ static bool schur_pcg_demean(
     };
 
     std::vector<std::vector<std::pair<int32_t, double>>> rows(G_rest);
+    std::vector<size_t> next_compact(G_rest, 128);
     // 1. Diagonal block D_rest
     for (size_t r = 0; r < R; ++r) {
       size_t off = rest_off[r];
@@ -610,7 +626,10 @@ static bool schur_pcg_demean(
             int32_t hi = (u1 < u2) ? u2 : u1;
             auto& rl = rows[lo];
             rl.push_back({hi, wi});
-            if (rl.size() >= 128) compact_row(rl);
+            if (rl.size() >= next_compact[lo]) {
+              compact_row(rl);
+              next_compact[lo] = std::max<size_t>(128, rl.size() * 2);
+            }
           }
         }
       }
@@ -649,21 +668,43 @@ static bool schur_pcg_demean(
           int32_t ub = touched[b];
           ra.push_back({ub, -va * acc[ub]});
         }
-        if (ra.size() >= 128) compact_row(ra);
+        if (ra.size() >= next_compact[ua]) {
+          compact_row(ra);
+          next_compact[ua] = std::max<size_t>(128, ra.size() * 2);
+        }
       }
       for (size_t a = 0; a < nt; ++a) acc[touched[a]] = 0.0;
     }
-    // 4. Final compact into upper-triangular CSR and update exact Schur diagonal preconditioner
-    S_p.assign(G_rest + 1, 0);
+    // 4. Final compact into upper-triangular CSR, zeroing nested/redundant nullspace rows
+    std::vector<uint8_t> is_null(G_rest, 0);
     for (size_t u = 0; u < G_rest; ++u) {
       compact_row(rows[u]);
+      double d_uu = 0.0;
       for (const auto& kv : rows[u]) {
         if (kv.first == static_cast<int32_t>(u)) {
-          if (kv.second > 1e-12) inv_d_rest[u] = 1.0 / kv.second;
+          d_uu = kv.second;
+          break;
         }
-        if (std::abs(kv.second) > 1e-14) {
-          S_j.push_back(kv.first);
-          S_x.push_back(kv.second);
+      }
+      if (d_uu <= 1e-12 * std::max(d_orig_rest[u], 1e-300)) {
+        is_null[u] = 1;
+        inv_d_rest[u] = 0.0;
+      } else {
+        inv_d_rest[u] = 1.0 / d_uu;
+      }
+    }
+    S_p.assign(G_rest + 1, 0);
+    for (size_t u = 0; u < G_rest; ++u) {
+      if (!is_null[u]) {
+        double su = std::sqrt(std::max(d_orig_rest[u], 1e-300));
+        for (const auto& kv : rows[u]) {
+          size_t v = static_cast<size_t>(kv.first);
+          if (is_null[v]) continue;
+          double thresh = 1e-15 * su * std::sqrt(std::max(d_orig_rest[v], 1e-300));
+          if (std::abs(kv.second) > thresh) {
+            S_j.push_back(kv.first);
+            S_x.push_back(kv.second);
+          }
         }
       }
       S_p[u + 1] = static_cast<int32_t>(S_j.size());
@@ -720,7 +761,8 @@ static bool schur_pcg_demean(
 
     double rz_old = 0.0, s_n = 0.0;
     for (size_t g = 0; g < G_rest; ++g) {
-      double rv = r_vec[g];
+      double rv = (inv_d_rest[g] > 0.0) ? r_vec[g] : 0.0;
+      r_vec[g] = rv;
       double zv = rv * inv_d_rest[g];
       z_vec[g] = zv;
       p_vec[g] = zv;
@@ -1290,6 +1332,7 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
   double collin_tol = 1e-10;
   double fe_tol = 1e-10;
   int fe_max_iter = 1000;
+  bool has_intercept_or_fe = (K > 0);
   if (!Rf_isNull(control_sexp) && TYPEOF(control_sexp) == REALSXP && Rf_length(control_sexp) >= 5) {
     const double* cp = REAL(control_sexp);
     if (std::isfinite(cp[0]) && cp[0] > 0.0) score_tol = cp[0];
@@ -1297,6 +1340,7 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
     if (std::isfinite(cp[2]) && cp[2] > 0.0) collin_tol = cp[2];
     if (std::isfinite(cp[3]) && cp[3] > 0.0) fe_tol = cp[3];
     if (std::isfinite(cp[4]) && cp[4] >= 1.0) fe_max_iter = static_cast<int>(cp[4]);
+    if (Rf_length(control_sexp) >= 6 && std::isfinite(cp[5])) has_intercept_or_fe = (cp[5] != 0.0);
   }
 
   auto copy_numeric_vec = [](SEXP s, double* dst, size_t len, const char* label) {
@@ -1625,6 +1669,30 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
         A[b + a * P] = sa;
       }
     }
+    // Zero out regressors absorbed by fixed effects (relative to pre-demeaned weighted variance)
+    if (K > 0) {
+      double sum_wi = 0.0;
+      for (size_t i = 0; i < na; ++i) sum_wi += W_irls[i];
+      double inv_sw = (sum_wi > 0.0) ? (1.0 / sum_wi) : 0.0;
+      for (size_t a = 0; a < P; ++a) {
+        const double* xraw = X.data() + a * na;
+        double sx = 0.0;
+        for (size_t i = 0; i < na; ++i) sx += W_irls[i] * xraw[i];
+        double mx = sx * inv_sw;
+        double orig_var = 0.0;
+        for (size_t i = 0; i < na; ++i) {
+          double d = xraw[i] - mx;
+          orig_var += W_irls[i] * d * d;
+        }
+        if (A[a + a * P] <= collin_tol * std::max(orig_var, 1e-30)) {
+          for (size_t b = 0; b < P; ++b) {
+            A[a + b * P] = 0.0;
+            A[b + a * P] = 0.0;
+          }
+          b_rhs[a] = 0.0;
+        }
+      }
+    }
 
     std::vector<double> delta_beta;
     solve_small_sym(static_cast<int>(P), A, b_rhs, delta_beta, XtWX_inv, kept_idx, collin_tol);
@@ -1836,6 +1904,29 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
           A[b + a * P] = sa;
         }
       }
+      if (K > 0) {
+        double sum_wi = 0.0;
+        for (size_t i = 0; i < na; ++i) sum_wi += W_irls[i];
+        double inv_sw = (sum_wi > 0.0) ? (1.0 / sum_wi) : 0.0;
+        for (size_t a = 0; a < P; ++a) {
+          const double* xraw = X.data() + a * na;
+          double sx = 0.0;
+          for (size_t i = 0; i < na; ++i) sx += W_irls[i] * xraw[i];
+          double mx = sx * inv_sw;
+          double orig_var = 0.0;
+          for (size_t i = 0; i < na; ++i) {
+            double d = xraw[i] - mx;
+            orig_var += W_irls[i] * d * d;
+          }
+          if (A[a + a * P] <= collin_tol * std::max(orig_var, 1e-30)) {
+            for (size_t b = 0; b < P; ++b) {
+              A[a + b * P] = 0.0;
+              A[b + a * P] = 0.0;
+            }
+            b_rhs[a] = 0.0;
+          }
+        }
+      }
       std::vector<double> db_final;
       solve_small_sym(static_cast<int>(P), A, b_rhs, db_final, XtWX_inv, kept_idx, collin_tol);
       for (size_t j = 0; j < P; ++j) beta[j] += db_final[j];
@@ -1915,34 +2006,50 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
   // Compute null deviance and log-likelihood
   double null_dev = 0.0;
   double loglik = 0.0;
-  double sum_w_ll = 0.0;
+  double sum_log_w = 0.0;
   for (size_t i = 0; i < na; ++i) {
     double wi = w[i];
     double yi = y[i];
-    sum_w_ll += wi;
+    if (wi > 0.0) sum_log_w += std::log(wi);
     if (family_code == 1) {
-      double mui0 = std::max(y_mean, 1e-30);
+      double mui0 = has_intercept_or_fe ? std::max(y_mean, 1e-30) : std::exp(std::min(std::max(offset[i], -35.0), 35.0));
       double term = (yi > 0.0) ? (yi * std::log(yi / mui0)) : 0.0;
       null_dev += 2.0 * wi * (term - (yi - mui0));
       double eta_i = std::min(std::max(eta[i], -35.0), 35.0);
       double mu_i = std::exp(eta_i);
       loglik += wi * (yi * eta_i - mu_i - std::lgamma(yi + 1.0));
     } else if (is_binomial) {
-      double pi0 = std::min(std::max(y_mean, 1e-15), 1.0 - 1e-15);
+      double pi0;
+      if (has_intercept_or_fe) {
+        pi0 = std::min(std::max(y_mean, 1e-15), 1.0 - 1e-15);
+      } else {
+        double e0 = offset[i];
+        if (family_code == 2) {
+          e0 = std::min(std::max(e0, -30.0), 30.0);
+          pi0 = 1.0 / (1.0 + std::exp(-e0));
+        } else if (family_code == 4) {
+          e0 = std::min(std::max(e0, -8.0), 8.0);
+          pi0 = 0.5 * std::erfc(-e0 * 0.70710678118654752440);
+        } else {
+          e0 = std::min(std::max(e0, -30.0), 3.5);
+          pi0 = 1.0 - std::exp(-std::exp(e0));
+        }
+        pi0 = std::min(std::max(pi0, 1e-15), 1.0 - 1e-15);
+      }
       double d1 = (yi > 0.0) ? (yi * std::log(yi / pi0)) : 0.0;
       double d2 = (yi < 1.0) ? ((1.0 - yi) * std::log((1.0 - yi) / (1.0 - pi0))) : 0.0;
       null_dev += 2.0 * wi * (d1 + d2);
       double pi = std::min(std::max(mu[i], 1e-15), 1.0 - 1e-15);
       loglik += wi * (yi * std::log(pi) + (1.0 - yi) * std::log(1.0 - pi));
     } else {
-      double r = yi - y_mean;
+      double r = yi - (has_intercept_or_fe ? y_mean : offset[i]);
       null_dev += wi * r * r;
     }
   }
   if (family_code == 3) {
-    double n_eff = std::max(sum_w_ll, 1.0);
+    double n_eff = std::max(static_cast<double>(na), 1.0);
     double sigma2 = std::max(dev_old / n_eff, 1e-300);
-    loglik = -0.5 * n_eff * (std::log(2.0 * 3.14159265358979323846) + 1.0 + std::log(sigma2));
+    loglik = 0.5 * (sum_log_w - n_eff * (std::log(2.0 * 3.14159265358979323846) + 1.0 + std::log(sigma2)));
   }
 
   SEXP out = PROTECT(Rf_allocVector(VECSXP, 13));

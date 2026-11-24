@@ -7,12 +7,12 @@
 \method{logLik}{dbglm}(object, ...)
 }
 \arguments{
-\item{object}{A `dbglm` object.}
+\item{object}{A \code{dbglm} object.}
 
 \item{...}{Additional arguments (currently unused).}
 }
 \value{
-An object of class `"logLik"` with attributes `df` and `nobs`.
+An object of class \code{"logLik"} with attributes \code{df} and \code{nobs}.
 }
 \description{
 Log-likelihood method for dbglm objects

@@ -284,7 +284,7 @@ execute_local_hdfe_cpp = function(inputs, xvars_sql, xvar_names) {
   S = res[["cross"]]
   rownames(S) = all_vars
   colnames(S) = all_vars
-  fit = fit_ols(S, yvar, xvar_names, drop_collinear = TRUE, verbose = FALSE)
+  fit = fit_ols(S, yvar, xvar_names, drop_collinear = TRUE, verbose = isTRUE(inputs[["verbose"]]))
   betahat = fit[["coef"]]
   xvar_names_kept = fit[["x"]]
   collin_vars = fit[["dropped"]]
@@ -403,6 +403,7 @@ execute_1fe_moments_fast = function(inputs, xvars_sql, xvar_names) {
         "CAST(COUNT(*) AS BIGINT) AS __n",
         paste0(w_cnt, " AS __w"),
         "AVG(__v1) AS __ym",
+        vapply(seq_len(m), function(i) sprintf("SUM(__v%d) AS __sx_%d", i, i), character(1)),
         vapply(seq_len(m), function(i) sprintf("SUM(__v%d * __v%d) AS __rss_%d", i, i, i), character(1))
       )
       for (i in seq_len(m)) {
@@ -418,6 +419,7 @@ execute_1fe_moments_fast = function(inputs, xvars_sql, xvar_names) {
         "CAST(COUNT(*) AS BIGINT) AS __n",
         "SUM(__w_in) AS __w",
         "SUM(__w_in * __v1) / SUM(__w_in) AS __ym",
+        vapply(seq_len(m), function(i) sprintf("SUM(__w_in * __v%d) AS __sx_%d", i, i), character(1)),
         vapply(seq_len(m), function(i) sprintf("SUM(__w_in * __v%d * __v%d) AS __rss_%d", i, i, i), character(1))
       )
       for (i in seq_len(m)) {
@@ -432,6 +434,7 @@ execute_1fe_moments_fast = function(inputs, xvars_sql, xvar_names) {
         }
       }
     }
+    outer_sx_terms = vapply(seq_len(m), function(i) sprintf("SUM(__sx_%d) AS sum_wx_%d", i, i), character(1))
     outer_rss_terms = vapply(seq_len(m), function(i) sprintf("SUM(__rss_%d) AS raw_ss_%d", i, i), character(1))
 
     sql = paste0(
@@ -439,7 +442,7 @@ execute_1fe_moments_fast = function(inputs, xvars_sql, xvar_names) {
       "grp AS (\n  SELECT ", paste(inner_terms, collapse = ", "), "\n  FROM base\n  GROUP BY ", fe[1L], "\n)\n",
       "SELECT\n  CAST(SUM(__n) AS BIGINT) AS n_total,\n  CAST(COUNT(*) AS BIGINT) AS n_fe1,\n",
       "  SUM(__w) AS sum_w,\n  SUM(__w * __ym) AS sum_wy_raw,\n  SUM(__w * __ym * __ym) AS sum_wym_sq,\n  ",
-      paste(c(outer_rss_terms, outer_cov_terms), collapse = ",\n  "), "\nFROM grp"
+      paste(c(outer_sx_terms, outer_rss_terms, outer_cov_terms), collapse = ",\n  "), "\nFROM grp"
     )
     df = tryCatch(dbGetQuery(conn, sql), error = function(e) NULL)
     if (is.null(df) || nrow(df) != 1L) {
@@ -466,8 +469,10 @@ execute_1fe_moments_fast = function(inputs, xvars_sql, xvar_names) {
       return(NULL)
     }
     for (i in 2:m) {
-      col_raw_ss = max(as.numeric(df[[sprintf("raw_ss_%d", i)]]), 1e-30)
-      if (cross[i, i] <= 1e-11 * col_raw_ss) {
+      raw_ss_i = as.numeric(df[[sprintf("raw_ss_%d", i)]])
+      sum_wx_i = as.numeric(df[[sprintf("sum_wx_%d", i)]])
+      col_tss = max(raw_ss_i - (sum_wx_i^2) / sum_w, 1e-30)
+      if (cross[i, i] <= 1e-11 * col_tss) {
         cross[i, ] = 0.0
         cross[, i] = 0.0
       }
@@ -481,7 +486,9 @@ execute_1fe_moments_fast = function(inputs, xvars_sql, xvar_names) {
     raw_terms = c(
       "CAST(COUNT(*) AS BIGINT) AS n_total",
       if (is.null(w_col)) paste0(cast_dbl("COUNT(*)"), " AS sum_w") else "SUM(__w_in) AS sum_w",
-      if (is.null(w_col)) "SUM(__v1) AS sum_wy_raw" else "SUM(__w_in * __v1) AS sum_wy_raw"
+      if (is.null(w_col)) "SUM(__v1) AS sum_wy_raw" else "SUM(__w_in * __v1) AS sum_wy_raw",
+      if (is.null(w_col)) sprintf("SUM(__v%d) AS sum_wx_%d", seq_len(m), seq_len(m))
+      else sprintf("SUM(__w_in * __v%d) AS sum_wx_%d", seq_len(m), seq_len(m))
     )
     btw_terms = "CAST(COUNT(*) AS BIGINT) AS n_fe1"
     for (i in seq_len(m)) {
@@ -530,7 +537,9 @@ execute_1fe_moments_fast = function(inputs, xvars_sql, xvar_names) {
     }
     for (i in 2:m) {
       r_ii = as.numeric(df_raw[[sprintf("r_%d_%d", i, i)]])
-      if (cross[i, i] <= 1e-11 * max(r_ii, 1e-30)) {
+      sum_wx_i = as.numeric(df_raw[[sprintf("sum_wx_%d", i)]])
+      col_tss = max(r_ii - (sum_wx_i^2) / sum_w, 1e-30)
+      if (cross[i, i] <= 1e-11 * col_tss) {
         cross[i, ] = 0.0
         cross[, i] = 0.0
       }
@@ -539,7 +548,7 @@ execute_1fe_moments_fast = function(inputs, xvars_sql, xvar_names) {
     tss_total = max(0, as.numeric(df_raw[["r_1_1"]]) - (sum_wy_raw^2) / sum_w)
   }
 
-  fit = fit_ols(cross, yvar, xvar_names, drop_collinear = TRUE, verbose = FALSE)
+  fit = fit_ols(cross, yvar, xvar_names, drop_collinear = TRUE, verbose = isTRUE(inputs[["verbose"]]))
   betahat = fit[["coef"]]
   xvar_names_kept = fit[["x"]]
   collin_vars = fit[["dropped"]]
@@ -768,6 +777,15 @@ execute_cell_moments_fast = function(inputs, xvars_sql, xvar_names) {
     return(NULL)
   }
   cross = crossprod(Y_tilde * sqrt(w)) + W_within
+  sum_w_all = sum(w)
+  for (i in 2:m) {
+    m_i = sum(w * Y_raw[, i]) / sum_w_all
+    orig_var_i = W_within[i, i] + sum(w * (Y_raw[, i] - m_i)^2)
+    if (cross[i, i] <= 1e-11 * max(orig_var_i, 1e-30)) {
+      cross[i, ] = 0.0
+      cross[, i] = 0.0
+    }
+  }
   rownames(cross) = all_vars
   colnames(cross) = all_vars
 

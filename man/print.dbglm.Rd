@@ -7,9 +7,9 @@
 \method{print}{dbglm}(x, fe = FALSE, ...)
 }
 \arguments{
-\item{x}{A `dbglm` object.}
+\item{x}{A \code{dbglm} object.}
 
-\item{fe}{Should fixed effects be displayed? Default is `FALSE`.}
+\item{fe}{Ignored (fixed effects are always absorbed in \code{dbglm}).}
 
 \item{...}{Additional arguments (currently unused).}
 }

@@ -7,13 +7,13 @@
 \method{predict}{dbglm}(object, newdata = NULL, type = c("link", "response"), ...)
 }
 \arguments{
-\item{object}{A `dbglm` object.}
+\item{object}{A \code{dbglm} object.}
 
 \item{newdata}{Data frame for predictions (required).}
 
-\item{type}{Scale of predictions: `"link"` (linear predictor) or
-`"response"` (fitted mean via `family$linkinv`). Default is `"link"`,
-matching [stats::predict.glm()].}
+\item{type}{Scale of predictions: \code{"link"} (linear predictor) or
+\code{"response"} (fitted mean via \code{family$linkinv}). Default is \code{"link"},
+matching \code{\link[stats:predict.glm]{stats::predict.glm()}}.}
 
 \item{...}{Additional arguments (currently unused).}
 }

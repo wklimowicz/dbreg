@@ -7,12 +7,12 @@
 \method{summary}{dbglm}(object, ...)
 }
 \arguments{
-\item{object}{A `dbglm` object.}
+\item{object}{A \code{dbglm} object.}
 
 \item{...}{Additional arguments (currently unused).}
 }
 \value{
-The `dbglm` object (for consistent printing of the regression table).
+The \code{dbglm} object (for consistent printing of the regression table).
 }
 \description{
 Summary method for dbglm objects

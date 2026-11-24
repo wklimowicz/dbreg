@@ -6,7 +6,7 @@
 #'
 #' @section General:
 #' - `dbreg.verbose`: Default for the `verbose` argument of [dbreg()],
-#'   [dbivreg()] and [dbbinsreg()]. Default `FALSE`.
+#'   [dbglm()], [dbivreg()] and [dbbinsreg()]. Default `FALSE`.
 #'
 #' @section Alternating projections:
 #' Alternating projections (AP) recover exact fixed effects when the

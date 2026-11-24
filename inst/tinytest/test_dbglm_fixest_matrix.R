@@ -180,3 +180,72 @@ expect_message(
   "local C\\+\\+ HDFE solver",
   info = "verbose=TRUE uses local C++ HDFE solver for HC1 2-FE"
 )
+
+# ---------------------------------------------------------------------------
+# Audit Round 2 Regression Tests
+# ---------------------------------------------------------------------------
+
+# 1. Nested/redundant FEs (u nested in g) in C++ Schur-PCG solver
+set.seed(2027)
+n_nest = 600L
+u_nest = sample(1:30, n_nest, replace = TRUE)
+g_nest = (u_nest - 1L) %/% 5L + 1L
+t_nest = sample(1:10, n_nest, replace = TRUE)
+df_nest = data.frame(
+  u = u_nest, t = t_nest, g = g_nest,
+  x1 = rnorm(n_nest), x2 = rnorm(n_nest),
+  w = runif(n_nest, 0.5, 3.0)
+)
+df_nest$y = 0.5 * df_nest$x1 - 0.35 * df_nest$x2 + sin(df_nest$u) + cos(df_nest$t) + rnorm(n_nest, 0, 0.5)
+fit_nest = dbreg(y ~ x1 + x2 | u + t + g, data = df_nest, weights = "w", strategy = "demean", vcov = ~u)
+ref_nest = fixest::feols(y ~ x1 + x2 | u + t + g, data = df_nest, weights = ~w, vcov = ~u, fixef.rm = "none")
+expect_equal(unname(coef(fit_nest)), unname(coef(ref_nest)), tolerance = 1e-6, info = "Nested 3-FE weighted C++ Schur-PCG coefs")
+
+# 2. FE-collinear regressor dropped in dbglm() and execute_cell_moments_fast()
+df_fe_col = df_nest
+df_fe_col$x_fe = 2.5 * df_fe_col$u - 1.3 * df_fe_col$t
+df_fe_col$yp = rpois(n_nest, exp(0.2 + 0.3 * df_fe_col$x1))
+fit_glm_col = dbglm(yp ~ x1 + x_fe | u + t, data = df_fe_col, family = poisson())
+expect_true("x_fe" %in% fit_glm_col[["collin.var"]], info = "dbglm drops FE-collinear regressor")
+expect_false("x_fe" %in% names(coef(fit_glm_col)), info = "FE-collinear regressor absent from dbglm coef")
+
+df_cm_col = data.frame(
+  fe1 = rep(1:10, each = 200),
+  fe2 = rep(1:10, times = 200),
+  x1 = rnorm(2000)
+)
+df_cm_col$x_fe = 3.0 * df_cm_col$fe1 - 2.0 * df_cm_col$fe2
+df_cm_col$y = 0.5 * df_cm_col$x1 + df_cm_col$fe1 + rnorm(2000)
+fit_cm_col = dbreg(y ~ x1 + x_fe | fe1 + fe2, data = df_cm_col, strategy = "demean")
+expect_true("x_fe" %in% fit_cm_col[["collin.var"]], info = "cell-moments fast path drops FE-collinear regressor")
+
+# 3. Weighted Gaussian logLik matches stats::glm()
+df_wg = data.frame(x = rnorm(200), w = runif(200, 5, 15))
+df_wg$y = 1.0 + 0.7 * df_wg$x + rnorm(200, 0, 1.5)
+ref_wg = stats::glm(y ~ x, data = df_wg, family = gaussian(), weights = w)
+fit_wg_cpp = dbglm(y ~ x, data = df_wg, family = gaussian(), weights = "w")
+fit_wg_mom = dbglm(y ~ x, data = df_wg, family = gaussian(), weights = "w", strategy = "moments")
+expect_equal(as.numeric(logLik(fit_wg_cpp)), as.numeric(logLik(ref_wg)), tolerance = 1e-6, info = "Weighted Gaussian logLik (C++)")
+expect_equal(as.numeric(logLik(fit_wg_mom)), as.numeric(logLik(ref_wg)), tolerance = 1e-6, info = "Weighted Gaussian logLik (moments)")
+
+# 4. Step-halving backtracking in execute_dbglm_sql_moments()
+df_bad = data.frame(x = c(rep(0, 100), 100), y = c(rep(1, 100), 1000))
+ref_bad = stats::glm(y ~ x, data = df_bad, family = poisson())
+fit_bad = dbglm(y ~ x, data = df_bad, family = poisson(), strategy = "moments")
+expect_true(fit_bad[["converged"]], info = "SQL moments step-halving converges on steep Poisson")
+expect_equal(unname(coef(fit_bad)), unname(coef(ref_bad)), tolerance = 1e-4, info = "SQL moments step-halving matches glm")
+
+# 5. Centered TSS check in execute_1fe_moments_fast() (high-mean regressor not falsely dropped)
+df_hm = data.frame(fe1 = rep(1:20, each = 100))
+df_hm$x = 1e4 + 100 * sin(df_hm$fe1) + rnorm(2000, 0, 0.01)
+df_hm$y = 5.0 * df_hm$x + rnorm(2000, 0, 0.01)
+fit_hm = dbreg(y ~ x | fe1, data = df_hm, strategy = "demean")
+ref_hm = fixest::feols(y ~ x | fe1, data = df_hm, fixef.rm = "none")
+expect_equal(unname(coef(fit_hm)), unname(coef(ref_hm)), tolerance = 1e-5, info = "1-FE moments does not drop high-mean regressor")
+
+# 6. verbose = TRUE emits messages in dbglm()
+expect_message(
+  dbglm(y_pois ~ x1, data = df_r1, family = poisson(), strategy = "moments", verbose = TRUE),
+  "\\[dbglm\\]",
+  info = "dbglm verbose=TRUE emits diagnostic messages"
+)

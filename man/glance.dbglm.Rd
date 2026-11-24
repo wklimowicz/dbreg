@@ -7,12 +7,12 @@
 \method{glance}{dbglm}(x, ...)
 }
 \arguments{
-\item{x}{A `dbglm` object.}
+\item{x}{A \code{dbglm} object.}
 
 \item{...}{Additional arguments (currently unused).}
 }
 \value{
-A one-row `data.frame` of model-level GLM summaries.
+A one-row \code{data.frame} of model-level GLM summaries.
 }
 \description{
 Glance tidier for dbglm objects

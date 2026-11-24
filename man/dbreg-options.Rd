@@ -11,7 +11,7 @@ e.g. \code{options(dbreg.verbose = TRUE)}.
 
 \itemize{
 \item \code{dbreg.verbose}: Default for the \code{verbose} argument of \code{\link[=dbreg]{dbreg()}},
-\code{\link[=dbivreg]{dbivreg()}} and \code{\link[=dbbinsreg]{dbbinsreg()}}. Default \code{FALSE}.
+\code{\link[=dbglm]{dbglm()}}, \code{\link[=dbivreg]{dbivreg()}} and \code{\link[=dbbinsreg]{dbbinsreg()}}. Default \code{FALSE}.
 }
 }
 

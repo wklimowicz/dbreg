@@ -314,3 +314,9 @@ df_sort_ho$y = 2.0 * (df_sort_ho$x1 - 1e8) - 1.2 * df_sort_ho$x2 + sin(df_sort_h
 fit_sort_ho = dbreg(y ~ x1 + x2 | u, data = df_sort_ho, strategy = "demean")
 ref_sort_ho = fixest::feols(y ~ x1 + x2 | u, data = df_sort_ho, fixef.rm = "none")
 expect_equal(unname(coef(fit_sort_ho)), unname(coef(ref_sort_ho)), tolerance = 1e-5, info = "Sorted high-offset 1-FE falls back cleanly")
+
+# 15. Weighted high-offset 1-FE and 2-FE cell-moments fall back cleanly
+df_sort_ho$w = runif(nrow(df_sort_ho), 0.5, 2.5)
+fit_sort_how = dbreg(y ~ x1 + x2 | u, data = df_sort_ho, weights = "w", strategy = "demean")
+ref_sort_how = fixest::feols(y ~ x1 + x2 | u, data = df_sort_ho, weights = ~w, fixef.rm = "none")
+expect_equal(unname(coef(fit_sort_how)), unname(coef(ref_sort_how)), tolerance = 1e-5, info = "Weighted sorted high-offset 1-FE falls back cleanly")

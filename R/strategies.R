@@ -472,7 +472,7 @@ execute_1fe_moments_fast = function(inputs, xvars_sql, xvar_names) {
       raw_ss_i = as.numeric(df[[sprintf("raw_ss_%d", i)]])
       sum_wx_i = as.numeric(df[[sprintf("sum_wx_%d", i)]])
       col_tss = max(raw_ss_i - (sum_wx_i^2) / sum_w, 0.0)
-      if (raw_ss_i > 1e10 * max(col_tss, 1e-30) && cross[i, i] > 1e-24 * max(raw_ss_i, 1e-30)) {
+      if (raw_ss_i > 1e10 * max(col_tss, 1e-30) && (cross[i, i] < 0 || abs(cross[i, i]) > 1e-24 * max(raw_ss_i, 1e-30))) {
         return(NULL)
       }
       if (i >= 2L && (col_tss <= 1e-14 * max(raw_ss_i, 1e-30) || cross[i, i] <= 1e-11 * max(col_tss, 1e-30))) {
@@ -757,9 +757,18 @@ execute_cell_moments_fast = function(inputs, xvars_sql, xvar_names) {
     return(NULL)
   }
   # Guard against catastrophic cancellation on extreme uncentered offsets
+  sum_w_all = sum(w)
+  if (any(diag(W_within) < 0)) {
+    return(NULL)
+  }
   col_max = apply(abs(Y_raw), 2L, max)
-  col_var_between = if (nrow(Y_raw) > 1L) apply(Y_raw, 2L, stats::var) else rep(0.0, ncol(Y_raw))
-  col_sd = sqrt(pmax(diag(W_within), 0) / n_total + col_var_between + 1e-30)
+  col_means_w = as.numeric(crossprod(w, Y_raw)) / sum_w_all
+  col_var_between = if (nrow(Y_raw) > 1L) {
+    as.numeric(crossprod(w, sweep(Y_raw, 2L, col_means_w, "-")^2)) / sum_w_all
+  } else {
+    rep(0.0, ncol(Y_raw))
+  }
+  col_sd = sqrt(pmax(diag(W_within), 0) / sum_w_all + col_var_between + 1e-30)
   if (any(!is.finite(col_sd) | col_max > 1e5 * col_sd)) {
     return(NULL)
   }

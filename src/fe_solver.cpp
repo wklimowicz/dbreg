@@ -1684,7 +1684,8 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
           double d = xraw[i] - mx;
           orig_var += W_irls[i] * d * d;
         }
-        if (A[a + a * P] <= collin_tol * std::max(orig_var, 1e-30)) {
+        double orig_ss = orig_var + sum_wi * mx * mx;
+        if (orig_var <= 1e-14 * std::max(orig_ss, 1e-30) || A[a + a * P] <= collin_tol * std::max(orig_var, 1e-30)) {
           for (size_t b = 0; b < P; ++b) {
             A[a + b * P] = 0.0;
             A[b + a * P] = 0.0;
@@ -1918,7 +1919,8 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
             double d = xraw[i] - mx;
             orig_var += W_irls[i] * d * d;
           }
-          if (A[a + a * P] <= collin_tol * std::max(orig_var, 1e-30)) {
+          double orig_ss = orig_var + sum_wi * mx * mx;
+          if (orig_var <= 1e-14 * std::max(orig_ss, 1e-30) || A[a + a * P] <= collin_tol * std::max(orig_var, 1e-30)) {
             for (size_t b = 0; b < P; ++b) {
               A[a + b * P] = 0.0;
               A[b + a * P] = 0.0;

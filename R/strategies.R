@@ -471,8 +471,8 @@ execute_1fe_moments_fast = function(inputs, xvars_sql, xvar_names) {
     for (i in 2:m) {
       raw_ss_i = as.numeric(df[[sprintf("raw_ss_%d", i)]])
       sum_wx_i = as.numeric(df[[sprintf("sum_wx_%d", i)]])
-      col_tss = max(raw_ss_i - (sum_wx_i^2) / sum_w, 1e-30)
-      if (cross[i, i] <= 1e-11 * col_tss) {
+      col_tss = max(raw_ss_i - (sum_wx_i^2) / sum_w, 0.0)
+      if (col_tss <= 1e-14 * max(raw_ss_i, 1e-30) || cross[i, i] <= 1e-11 * max(col_tss, 1e-30)) {
         cross[i, ] = 0.0
         cross[, i] = 0.0
       }
@@ -538,8 +538,8 @@ execute_1fe_moments_fast = function(inputs, xvars_sql, xvar_names) {
     for (i in 2:m) {
       r_ii = as.numeric(df_raw[[sprintf("r_%d_%d", i, i)]])
       sum_wx_i = as.numeric(df_raw[[sprintf("sum_wx_%d", i)]])
-      col_tss = max(r_ii - (sum_wx_i^2) / sum_w, 1e-30)
-      if (cross[i, i] <= 1e-11 * col_tss) {
+      col_tss = max(r_ii - (sum_wx_i^2) / sum_w, 0.0)
+      if (col_tss <= 1e-14 * max(r_ii, 1e-30) || cross[i, i] <= 1e-11 * max(col_tss, 1e-30)) {
         cross[i, ] = 0.0
         cross[, i] = 0.0
       }
@@ -781,7 +781,8 @@ execute_cell_moments_fast = function(inputs, xvars_sql, xvar_names) {
   for (i in 2:m) {
     m_i = sum(w * Y_raw[, i]) / sum_w_all
     orig_var_i = W_within[i, i] + sum(w * (Y_raw[, i] - m_i)^2)
-    if (cross[i, i] <= 1e-11 * max(orig_var_i, 1e-30)) {
+    orig_ss_i = orig_var_i + sum_w_all * m_i * m_i
+    if (orig_var_i <= 1e-14 * max(orig_ss_i, 1e-30) || cross[i, i] <= 1e-11 * max(orig_var_i, 1e-30)) {
       cross[i, ] = 0.0
       cross[, i] = 0.0
     }

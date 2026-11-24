@@ -249,3 +249,11 @@ expect_message(
   "\\[dbglm\\]",
   info = "dbglm verbose=TRUE emits diagnostic messages"
 )
+
+# 7. Constant non-zero regressor with FE is dropped cleanly in dbglm() & dbreg()
+df_const = df_fe_col
+df_const$c1 = 1.0
+fit_const_p = dbglm(yp ~ x1 + c1 | u, data = df_const, family = poisson())
+expect_true(fit_const_p[["converged"]], info = "Poisson with constant regressor + 1-FE converges")
+expect_true("c1" %in% fit_const_p[["collin.var"]], info = "Poisson drops constant regressor with 1-FE")
+expect_false("c1" %in% names(coef(fit_const_p)), info = "constant regressor absent from Poisson coef")

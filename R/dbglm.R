@@ -698,11 +698,15 @@ execute_dbglm_compress = function(inputs, xvars_sql, xvar_names, threads = 2L) {
 
   # Reconcile cell-grouped deviance/logLik to exact row-level values
   if (fam_code %in% c(2L, 4L, 5L)) {
-    # Row-level Bernoulli deviance = -2 * logLik; null deviance from global p0
+    # Row-level Bernoulli deviance = -2 * logLik; null deviance from global p0 (or linkinv(0) if 0+ no-FE)
     res[["deviance"]] = -2.0 * as.numeric(res[["loglik"]])
     sw = sum(as.numeric(cells[["__w"]])[keep_idx])
     swy = sum(as.numeric(cells[["__w"]])[keep_idx] * as.numeric(cells[["__y"]])[keep_idx])
-    p0 = min(max(swy / max(sw, 1e-30), 1e-15), 1 - 1e-15)
+    p0 = if (isTRUE(inputs[["intercept"]]) || length(fe) > 0L) {
+      min(max(swy / max(sw, 1e-30), 1e-15), 1 - 1e-15)
+    } else {
+      min(max(inputs[["fam_info"]][["family_obj"]][["linkinv"]](0.0), 1e-15), 1 - 1e-15)
+    }
     res[["null_deviance"]] = -2.0 * (swy * log(p0) + (sw - swy) * log(1 - p0))
   } else if (fam_code == 1L) {
     wc = as.numeric(cells[["__w"]])[keep_idx]
@@ -953,7 +957,7 @@ execute_dbglm_sql_moments = function(inputs, xvars_sql, xvar_names) {
     # Backtracking line search from current beta (guarantees monotone deviance decrease)
     step_scale = 1.0
     beta_try = beta + delta
-    if (family_code != 3L && step_max_halvings > 0L) {
+    if (family_code != 3L) {
       eval_dev = function(b) {
         q = paste0(
           base_cte, ",\nwork_eta AS (\n  SELECT __y, __w, ", build_eta_clamped(b), " AS __eta FROM base\n),\n",
@@ -964,7 +968,7 @@ execute_dbglm_sql_moments = function(inputs, xvars_sql, xvar_names) {
       }
       dev_next = eval_dev(beta_try)
       hv = 0L
-      while ((!is.finite(dev_next) || dev_next > dev_cur + 1e-6 * (1.0 + abs(dev_cur))) && hv < step_max_halvings) {
+      while (step_max_halvings > 0L && (!is.finite(dev_next) || dev_next > dev_cur + 1e-6 * (1.0 + abs(dev_cur))) && hv < step_max_halvings) {
         hv = hv + 1L
         step_scale = 0.5^hv
         beta_try = beta + step_scale * delta

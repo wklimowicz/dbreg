@@ -976,7 +976,10 @@ execute_dbglm_sql_moments = function(inputs, xvars_sql, xvar_names) {
     if (verbose) {
       message(sprintf("[dbglm] iter %d: dev = %.6f, rel_change = %.3e, step = %.3g", it, dev_old, rel_change, step_scale))
     }
-    if ((family_code == 3L) || ((rel_change < tol && max_step < sqrt(tol)) || (max_score <= score_tol && max_step < sqrt(tol)))) {
+    if ((family_code == 3L) ||
+        ((step_max_halvings == 0L || hv < step_max_halvings) &&
+         ((rel_change < tol && max_step < sqrt(tol)) ||
+          (length(kept_names) > 0L && max_score <= score_tol && max_step < sqrt(tol))))) {
       converged = TRUE
       break
     }
@@ -989,7 +992,7 @@ execute_dbglm_sql_moments = function(inputs, xvars_sql, xvar_names) {
   # Compute HC1 or Cluster score meat matrix in 1 SQL pass at the converged beta
   meat_mat = NULL
   n_clusters = 0L
-  if (vcov_type_req %in% c("hc1", "cluster")) {
+  if (p_kept > 0L && vcov_type_req %in% c("hc1", "cluster")) {
     kept_pos = match(kept_names, all_x_names)
     kept_x_sql = all_x_sql[kept_pos]
     lin_terms_f = sprintf("(%.17e * %s)", beta, all_x_sql)

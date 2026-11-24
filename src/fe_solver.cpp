@@ -1874,7 +1874,9 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
       }
     }
 
-    if ((rel_change < tol && max_db < tol * 10.0) || (max_score <= score_tol && max_db < tol * 10.0)) {
+    bool conv_now = (rel_change < tol && max_db < tol * 10.0) ||
+                    (K == 0 && !kept_idx.empty() && max_score <= score_tol && max_db < tol * 10.0);
+    if (conv_now && (step_max_halvings == 0 || halvings < step_max_halvings)) {
       // Re-evaluate X_tilde and Fisher information A = X_tilde^T W_irls X_tilde at the final converged W_irls
       std::memcpy(Y_work.data(), z_resid.data(), na * sizeof(double));
       if (P > 0) std::memcpy(Y_work.data() + na, X.data(), na * P * sizeof(double));

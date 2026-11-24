@@ -491,7 +491,11 @@ process_dbreg_inputs = function(inputs) {
         }, logical(1)))
       }
     }
-    num_check_cols = unique(c(intersect(yvar, double_cols), sample_x))
+    numeric_offset_cols = all_model_vars[vapply(all_model_vars, function(nm) {
+      col = schema_zero[[nm]]
+      (is.numeric(col) || inherits(col, "integer64")) && !inherits(col, c("Date", "POSIXt", "difftime"))
+    }, logical(1))]
+    num_check_cols = intersect(unique(c(yvar, xvars)), numeric_offset_cols)
     if (!is.null(sample_df) && nrow(sample_df) >= 2L && length(num_check_cols)) {
       has_extreme_offset = any(vapply(num_check_cols, function(v) {
         xv = as.numeric(sample_df[[v]])

@@ -296,3 +296,10 @@ df_ts$y_ts = 0.02 * (df_ts$ts - 1.7e9) + sin(df_ts$u) + cos(df_ts$t) + rnorm(nro
 fit_ts = dbreg(y_ts ~ ts | u + t, data = df_ts, strategy = "demean", vcov = "hc1")
 ref_ts = fixest::feols(y_ts ~ ts | u + t, data = df_ts, vcov = "hetero", fixef.rm = "none")
 expect_equal(unname(coef(fit_ts)), unname(coef(ref_ts)), tolerance = 1e-5, info = "High-offset Unix timestamp regressor kept and accurate")
+
+# 13. High-offset integer regressor in 1-FE dbreg() triggers has_extreme_offset and is NOT dropped
+df_its = data.frame(u = rep(1:10, each = 100L), x_int = as.integer(1700000000L + round(rnorm(1000L, 0, 100))), x_n = rnorm(1000L))
+df_its$y = 0.01 * (df_its$x_int - 1700000000) + 0.5 * df_its$x_n + sin(df_its$u) + rnorm(1000L)
+fit_its = dbreg(y ~ x_int + x_n | u, data = df_its, strategy = "demean")
+ref_its = fixest::feols(y ~ x_int + x_n | u, data = df_its, fixef.rm = "none")
+expect_equal(unname(coef(fit_its)), unname(coef(ref_its)), tolerance = 1e-5, info = "High-offset integer regressor kept in 1-FE dbreg")

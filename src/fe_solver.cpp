@@ -372,7 +372,7 @@ static bool schur_pcg_demean(
     head.assign(G_big + 1, 0);
     for (size_t i = 0; i < n; ++i) head[c_big[i] + 1]++;
     int64_t est_pairs = 0;
-    const int64_t pair_cap = std::min<int64_t>(250000000LL, static_cast<int64_t>(n) * 20LL);
+    const int64_t pair_cap = std::min<int64_t>(350000000LL, static_cast<int64_t>(n) * 35LL);
     for (size_t g = 0; g < G_big; ++g) {
       int64_t dg = head[g + 1];
       int64_t t = std::min<int64_t>(dg * static_cast<int64_t>(R), static_cast<int64_t>(G_rest));

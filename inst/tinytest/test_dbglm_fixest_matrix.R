@@ -303,3 +303,14 @@ df_its$y = 0.01 * (df_its$x_int - 1700000000) + 0.5 * df_its$x_n + sin(df_its$u)
 fit_its = dbreg(y ~ x_int + x_n | u, data = df_its, strategy = "demean")
 ref_its = fixest::feols(y ~ x_int + x_n | u, data = df_its, fixef.rm = "none")
 expect_equal(unname(coef(fit_its)), unname(coef(ref_its)), tolerance = 1e-5, info = "High-offset integer regressor kept in 1-FE dbreg")
+
+# 14. Sorted high-offset 1-FE table where first 256 rows are constant falls back cleanly
+df_sort_ho = data.frame(
+  u = c(rep(1L, 300L), rep(2:10, each = 100L)),
+  x1 = c(rep(1e8, 300L), 1e8 + rnorm(900L)),
+  x2 = rnorm(1200L)
+)
+df_sort_ho$y = 2.0 * (df_sort_ho$x1 - 1e8) - 1.2 * df_sort_ho$x2 + sin(df_sort_ho$u) + rnorm(1200L)
+fit_sort_ho = dbreg(y ~ x1 + x2 | u, data = df_sort_ho, strategy = "demean")
+ref_sort_ho = fixest::feols(y ~ x1 + x2 | u, data = df_sort_ho, fixef.rm = "none")
+expect_equal(unname(coef(fit_sort_ho)), unname(coef(ref_sort_ho)), tolerance = 1e-5, info = "Sorted high-offset 1-FE falls back cleanly")

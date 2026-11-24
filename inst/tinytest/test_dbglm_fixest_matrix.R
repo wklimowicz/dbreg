@@ -284,3 +284,15 @@ expect_false("c03" %in% names(coef(fit_c03)), info = "constant 0.3 regressor abs
 q_cte = "WITH base AS (SELECT 1 AS a) SELECT a FROM base"
 q_lim = dbreg:::sql_limit(q_cte, 10L, "sqlserver")
 expect_true(grepl("^WITH base AS \\(SELECT 1 AS a\\) SELECT TOP 10 a FROM base$", q_lim), info = "SQL Server sql_limit injects TOP into outer SELECT")
+expect_true(
+  grepl("^SELECT DISTINCT TOP 10 a, b FROM tbl$", dbreg:::sql_limit("SELECT DISTINCT a, b FROM tbl", 10L, "sqlserver")),
+  info = "SQL Server sql_limit places TOP after DISTINCT"
+)
+
+# 12. High-offset regressor (Unix timestamp scale 1.7e9 + sd=100) is NOT falsely dropped
+df_ts = df_nest
+df_ts$ts = 1.7e9 + rnorm(nrow(df_ts), 0, 100)
+df_ts$y_ts = 0.02 * (df_ts$ts - 1.7e9) + sin(df_ts$u) + cos(df_ts$t) + rnorm(nrow(df_ts))
+fit_ts = dbreg(y_ts ~ ts | u + t, data = df_ts, strategy = "demean", vcov = "hc1")
+ref_ts = fixest::feols(y_ts ~ ts | u + t, data = df_ts, vcov = "hetero", fixef.rm = "none")
+expect_equal(unname(coef(fit_ts)), unname(coef(ref_ts)), tolerance = 1e-5, info = "High-offset Unix timestamp regressor kept and accurate")

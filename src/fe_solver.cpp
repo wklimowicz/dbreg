@@ -1192,7 +1192,7 @@ SEXP dbreg_fe_demean_cpp(SEXP yx_list, SEXP fe_list, SEXP w_sexp, SEXP cl_sexp,
   }
   // Zero out constant or FE-absorbed regressor columns so scale-relative QR drops them
   for (size_t m = 1; m < M; ++m) {
-    if (orig_ss[m] <= 1e-14 * std::max(raw_ss[m], 1e-30) ||
+    if (orig_ss[m] <= 1e-24 * std::max(raw_ss[m], 1e-30) ||
         cross[m + m * M] <= 1e-12 * std::max(orig_ss[m], 1e-30)) {
       for (size_t k = 0; k < M; ++k) {
         cross[m + k * M] = 0.0;
@@ -1688,7 +1688,7 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
           orig_var += W_irls[i] * d * d;
         }
         double orig_ss = orig_var + sum_wi * mx * mx;
-        if (orig_var <= 1e-14 * std::max(orig_ss, 1e-30) || A[a + a * P] <= collin_tol * std::max(orig_var, 1e-30)) {
+        if (orig_var <= 1e-24 * std::max(orig_ss, 1e-30) || A[a + a * P] <= collin_tol * std::max(orig_var, 1e-30)) {
           for (size_t b = 0; b < P; ++b) {
             A[a + b * P] = 0.0;
             A[b + a * P] = 0.0;
@@ -1925,7 +1925,7 @@ SEXP dbreg_glm_hdfe_irls_cpp(SEXP y_sexp, SEXP x_list, SEXP fe_list, SEXP w_sexp
             orig_var += W_irls[i] * d * d;
           }
           double orig_ss = orig_var + sum_wi * mx * mx;
-          if (orig_var <= 1e-14 * std::max(orig_ss, 1e-30) || A[a + a * P] <= collin_tol * std::max(orig_var, 1e-30)) {
+          if (orig_var <= 1e-24 * std::max(orig_ss, 1e-30) || A[a + a * P] <= collin_tol * std::max(orig_var, 1e-30)) {
             for (size_t b = 0; b < P; ++b) {
               A[a + b * P] = 0.0;
               A[b + a * P] = 0.0;

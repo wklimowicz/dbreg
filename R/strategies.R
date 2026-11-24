@@ -783,7 +783,7 @@ execute_cell_moments_fast = function(inputs, xvars_sql, xvar_names) {
     m_i = sum(w * Y_raw[, i]) / sum_w_all
     orig_var_i = W_within[i, i] + sum(w * (Y_raw[, i] - m_i)^2)
     orig_ss_i = orig_var_i + sum_w_all * m_i * m_i
-    if (orig_var_i <= 1e-14 * max(orig_ss_i, 1e-30) || cross[i, i] <= 1e-11 * max(orig_var_i, 1e-30)) {
+    if (orig_var_i <= 1e-24 * max(orig_ss_i, 1e-30) || cross[i, i] <= 1e-11 * max(orig_var_i, 1e-30)) {
       cross[i, ] = 0.0
       cross[, i] = 0.0
     }

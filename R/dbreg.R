@@ -391,8 +391,9 @@ dbreg = function(
     "compress" = execute_compress_strategy(inputs),
     stop("Unknown strategy: ", chosen_strategy)
   )
-  # Finalize result
-  finalize_dbreg_result(result, inputs, chosen_strategy)
+  # Finalize result (preserve fallback strategy when compress prefix fastpath falls back)
+  actual_strategy = if (is.list(result) && !is.null(result[["strategy"]])) result[["strategy"]] else chosen_strategy
+  finalize_dbreg_result(result, inputs, actual_strategy)
 }
 
 #' Process and validate dbreg inputs

@@ -272,3 +272,15 @@ fit_bal = dbglm(y ~ x | u + t, data = g_bal, family = poisson(), ssc = "none")
 ref_bal = fixest::fepois(y ~ x | u + t, data = g_bal, fixef.rm = "none", ssc = fixest::ssc(K.adj = FALSE, K.fixef = "full"))
 expect_equal(fit_bal[["deviance"]], ref_bal[["deviance"]], tolerance = 1e-4, info = "Balanced 2-FE Poisson deviance matches fixest")
 expect_equal(unname(sqrt(diag(vcov(fit_bal)))), unname(sqrt(diag(vcov(ref_bal)))), tolerance = 1e-4, info = "Balanced 2-FE Poisson SE matches fixest")
+
+# 10. Constant non-power-of-2 regressor (0.3) dropped cleanly in dbreg_fe_demean_cpp
+df_c03 = df_nest
+df_c03$c03 = 0.3
+fit_c03 = dbreg(y ~ x1 + c03 | u + t, data = df_c03, strategy = "demean", vcov = "hc1")
+expect_true("c03" %in% fit_c03[["collin.var"]], info = "C++ HDFE solver drops constant 0.3 regressor")
+expect_false("c03" %in% names(coef(fit_c03)), info = "constant 0.3 regressor absent from coef")
+
+# 11. SQL Server sql_limit() does not wrap WITH CTE inside derived table
+q_cte = "WITH base AS (SELECT 1 AS a) SELECT a FROM base"
+q_lim = dbreg:::sql_limit(q_cte, 10L, "sqlserver")
+expect_true(grepl("^WITH base AS \\(SELECT 1 AS a\\) SELECT TOP 10 a FROM base$", q_lim), info = "SQL Server sql_limit injects TOP into outer SELECT")

@@ -255,8 +255,7 @@ dbglm = function(
   vcov_parsed = parse_vcov_args(vcov, cluster, valid_types = c("iid", "hc1", "hetero"))
   vcov_type_req = if (identical(vcov_parsed[["vcov_type"]], "hetero")) "hc1" else vcov_parsed[["vcov_type"]]
   cluster_var = vcov_parsed[["cluster_var"]]
-  has_fe_fml = length(Formula(fml))[2L] > 1L
-  ssc_parsed = parse_dbglm_ssc(ssc, vcov_type_req, has_fe = has_fe_fml)
+  ssc_parsed = NULL
 
   inputs = new.env(parent = emptyenv())
   env2env(
@@ -273,6 +272,7 @@ dbglm = function(
   on.exit(release_db_setup(inputs[["conn"]], inputs[["own_conn"]], inputs[["registered_table"]]), add = TRUE)
 
   process_dbglm_inputs(inputs)
+  inputs[["ssc_parsed"]] = parse_dbglm_ssc(ssc, vcov_type_req, has_fe = length(inputs[["fe"]]) > 0L)
 
   table_ref = sub("^FROM\\s+", "", inputs[["from_statement"]], ignore.case = TRUE)
   sql_design = sql_model_matrix(
@@ -289,7 +289,8 @@ dbglm = function(
   register_factor_display(inputs, sql_design[["factor_levels"]], sql_design[["level_aliases"]], sql_design[["i_columns"]])
 
   result = execute_dbglm_fit(inputs, xvars_sql, xvar_names)
-  finalize_dbreg_result(result, inputs, result[["strategy"]], class = c("dbglm", "dbreg"))
+  chosen_strat = if (is.list(result)) result[["strategy"]] else NULL
+  finalize_dbreg_result(result, inputs, chosen_strat, class = c("dbglm", "dbreg"))
 }
 
 #' Process and validate dbglm inputs
@@ -629,9 +630,8 @@ execute_dbglm_compress = function(inputs, xvars_sql, xvar_names, threads = 2L) {
       )
     }
     paste0(
-      "WITH base AS (\n  ", base_subq, "\n)\n",
       "SELECT ", group_expr, ", ", paste(agg_terms, collapse = ", "),
-      "\nFROM base\nGROUP BY ", group_expr
+      "\nFROM (\n  ", base_subq, "\n) base\nGROUP BY ", group_expr
     )
   }
 

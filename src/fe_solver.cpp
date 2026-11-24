@@ -1126,6 +1126,7 @@ SEXP dbreg_fe_demean_cpp(SEXP yx_list, SEXP fe_list, SEXP w_sexp, SEXP cl_sexp,
   }
   double tss = 0.0;
   std::vector<double> orig_ss(M, 0.0);
+  std::vector<double> raw_ss(M, 0.0);
   if (sum_w > 0.0) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) num_threads(std::min<int>(threads, static_cast<int>(M))) if (M > 1 && n > 8192)
@@ -1152,6 +1153,7 @@ SEXP dbreg_fe_demean_cpp(SEXP yx_list, SEXP fe_list, SEXP w_sexp, SEXP cl_sexp,
         }
       }
       orig_ss[m] = ss;
+      raw_ss[m] = ss + sum_w * mu * mu;
       if (m == 0) tss = ss;
       // Only pre-center by global mean when column has a large offset relative to its SD
       if (ss > 0.0 && std::abs(mu) > 1e3 * std::sqrt(ss / sum_w)) {
@@ -1188,9 +1190,10 @@ SEXP dbreg_fe_demean_cpp(SEXP yx_list, SEXP fe_list, SEXP w_sexp, SEXP cl_sexp,
       cross[b + a * M] = acc;
     }
   }
-  // Zero out regressor columns absorbed by the fixed effects so scale-relative QR drops them
+  // Zero out constant or FE-absorbed regressor columns so scale-relative QR drops them
   for (size_t m = 1; m < M; ++m) {
-    if (cross[m + m * M] <= 1e-12 * std::max(orig_ss[m], 1e-30)) {
+    if (orig_ss[m] <= 1e-14 * std::max(raw_ss[m], 1e-30) ||
+        cross[m + m * M] <= 1e-12 * std::max(orig_ss[m], 1e-30)) {
       for (size_t k = 0; k < M; ++k) {
         cross[m + k * M] = 0.0;
         cross[k + m * M] = 0.0;

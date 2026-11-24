@@ -918,9 +918,12 @@ spark_conn_cap_key = function(conn) {
 #' @keywords internal
 sql_limit = function(query, n, backend) {
   if (backend == "sqlserver") {
-    # SQL Server uses TOP n after SELECT; CTE queries starting with WITH must be wrapped
+    # SQL Server uses TOP n after SELECT; for CTE queries starting with WITH,
+    # inject TOP n into the outer SELECT (T-SQL disallows WITH inside derived tables).
     if (grepl("^\\s*SELECT\\b", query, ignore.case = TRUE)) {
       sub("^(\\s*)SELECT\\b", paste0("\\1SELECT TOP ", n), query, ignore.case = TRUE)
+    } else if (grepl("^\\s*WITH\\b", query, ignore.case = TRUE)) {
+      sub("(\\)\\s*)SELECT\\b", paste0("\\1SELECT TOP ", n), query, ignore.case = TRUE)
     } else {
       paste0("SELECT TOP ", n, " * FROM (", query, ") _dbreg_lim")
     }

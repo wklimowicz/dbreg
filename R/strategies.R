@@ -381,7 +381,7 @@ execute_1fe_moments_fast = function(inputs, xvars_sql, xvar_names) {
   all_vars = c(yvar, xvar_names)
   all_sql = c(yvar, xvars_sql)
   m = length(all_vars)
-  if (m > 25L) {
+  if (m < 2L || m > 25L) {
     return(NULL)
   }
   from_statement = inputs[["from_statement"]]
@@ -625,7 +625,7 @@ execute_cell_moments_fast = function(inputs, xvars_sql, xvar_names) {
   all_vars = c(yvar, xvar_names)
   all_sql = c(yvar, xvars_sql)
   m = length(all_vars)
-  if (m > 10L) {
+  if (m < 2L || m > 10L) {
     return(NULL)
   }
   from_statement = inputs[["from_statement"]]

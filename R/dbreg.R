@@ -747,7 +747,7 @@ dbreg_alternating_projections = function(
   inputs,
   xvars_sql,
   xvar_names,
-  max_iter = getOption("dbreg.ap_max_iter", 1000L),
+  max_iter = getOption("dbreg.ap_max_iter", 10000L),
   tol = getOption("dbreg.ap_tol", 1e-10)
 ) {
   env2env(inputs, environment(), c(
@@ -924,7 +924,7 @@ dbreg_alternating_projections = function(
     ").\n\n",
     "Options:\n",
     "  - Increase tolerance: options(dbreg.ap_tol = 1e-7)\n",
-    "  - Increase iterations: options(dbreg.ap_max_iter = 2000)\n",
+    "  - Increase iterations: options(dbreg.ap_max_iter = 20000)\n",
     "  - Use strategy = 'mundlak' (single-pass CRE estimator, no iteration needed)\n",
     "See ?`dbreg-options` for details.",
     call. = FALSE

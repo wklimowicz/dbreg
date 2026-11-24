@@ -8,7 +8,7 @@ dbreg_alternating_projections(
   inputs,
   xvars_sql,
   xvar_names,
-  max_iter = getOption("dbreg.ap_max_iter", 1000L),
+  max_iter = getOption("dbreg.ap_max_iter", 10000L),
   tol = getOption("dbreg.ap_tol", 1e-10)
 )
 }

@@ -13,7 +13,7 @@
 #' `"demean"` strategy can't demean analytically, e.g. for unbalanced or
 #' weighted two-way FE, or three or more FE. Used by [dbreg()] and [dbivreg()].
 #'
-#' - `dbreg.ap_max_iter`: Maximum number of AP cycles. Default `1000`.
+#' - `dbreg.ap_max_iter`: Maximum number of AP cycles. Default `10000`.
 #' - `dbreg.local_solver`: Logical; enable local C++17 / OpenMP HDFE solver on
 #'   DuckDB connections. Default `TRUE`.
 #' - `dbreg.local_solver_max_bytes`: Maximum estimated scan bytes for the local

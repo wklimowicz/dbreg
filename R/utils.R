@@ -569,6 +569,9 @@ restore_result_names = function(result, inputs) {
   if (!is.null(result[["n_fe_levels"]]) && !is.null(names(result[["n_fe_levels"]]))) {
     names(result[["n_fe_levels"]]) = restore_names(names(result[["n_fe_levels"]]), map)
   }
+  if (!is.null(result[["factor_levels"]]) && !is.null(names(result[["factor_levels"]]))) {
+    names(result[["factor_levels"]]) = restore_names(names(result[["factor_levels"]]), map)
+  }
   if (is.data.frame(result[["data"]])) {
     names(result[["data"]]) = restore_names(names(result[["data"]]), map)
   }
@@ -628,6 +631,9 @@ check_simple_terms = function(term_labels, what = "regressors", allow_interactio
 parse_single_col_arg = function(x, arg_name = "weights") {
   if (is.null(x)) return(NULL)
   if (inherits(x, "formula")) {
+    if (length(x) != 2L || length(Formula::Formula(x))[2L] != 1L) {
+      stop("`", arg_name, "` formula must be one-sided with a single column name (e.g., ~col).", call. = FALSE)
+    }
     rhs = formula(Formula::Formula(x), lhs = 0, rhs = 1)
     tt = stats::terms(rhs)
     tl = attr(tt, "term.labels")

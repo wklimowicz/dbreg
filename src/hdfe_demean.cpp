@@ -823,9 +823,12 @@ static bool irons_tuck_map_demean(
   }
   std::vector<size_t> rest_off;
   size_t G_rest = 0;
+  size_t max_Gr = 0;
   for (size_t k : rest_k) {
     rest_off.push_back(G_rest);
-    G_rest += static_cast<size_t>(sizes[k]);
+    size_t gk = static_cast<size_t>(sizes[k]);
+    if (gk > max_Gr) max_Gr = gk;
+    G_rest += gk;
   }
   size_t G_big = static_cast<size_t>(sizes[big_k]);
   size_t R = rest_k.size();
@@ -840,6 +843,14 @@ static bool irons_tuck_map_demean(
 #endif
   for (size_t m = 0; m < M; ++m) {
     double* ym = Y + m * n;
+    double col_scale = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+      double ay = std::abs(ym[i]);
+      if (ay > col_scale) col_scale = ay;
+    }
+    if (col_scale == 0.0) continue;
+    double col_tol = tol * col_scale;
+
     std::vector<double> b_big(G_big, 0.0);
     std::vector<double> b_rest(G_rest, 0.0);
     if (w) {
@@ -862,6 +873,7 @@ static bool irons_tuck_map_demean(
     std::vector<double> a1(G_rest, 0.0);
     std::vector<double> a2(G_rest, 0.0);
     std::vector<double> acc_big(G_big, 0.0);
+    std::vector<double> acc_r(R > 1 ? max_Gr : 0, 0.0);
 
     // One Gauss-Seidel cycle: update a_big from a_in, then update each FE in rest sequentially
     auto gs_cycle = [&](const std::vector<double>& a_in, std::vector<double>& a_out) -> double {
@@ -916,7 +928,7 @@ static bool irons_tuck_map_demean(
         size_t Gr = static_cast<size_t>(sizes[rest_k[r]]);
         const int32_t* cr = codes[rest_k[r]].data();
         const double* ihr = inv_h[rest_k[r]].data();
-        std::vector<double> acc_r(Gr, 0.0);
+        std::fill_n(acc_r.data(), Gr, 0.0);
         if (w) {
           for (size_t i = 0; i < n; ++i) {
             double s = a_big[c_big[i]];
@@ -951,15 +963,31 @@ static bool irons_tuck_map_demean(
     for (int cyc = 1; cyc <= max_cycles; ++cyc) {
       if (cyc * 2 > max_it_used) max_it_used = cyc * 2;
       double d1_max = gs_cycle(a0, a1);
-      if (d1_max <= tol) {
+      if (d1_max <= col_tol) {
         a0.swap(a1);
         col_conv = true;
         break;
       }
       double d2_max = gs_cycle(a1, a2);
-      if (d2_max <= tol) {
+      if (d2_max <= col_tol) {
         a0.swap(a2);
         col_conv = true;
+        break;
+      }
+      if (cyc >= 3) {
+        if (d2_max > 0.70 * prev_d) {
+          slow_streak++;
+          if (slow_streak >= 2) {
+            a0.swap(a2);
+            break;
+          }
+        } else {
+          slow_streak = 0;
+        }
+      }
+      prev_d = d2_max;
+      if (cyc == max_cycles) {
+        a0.swap(a2);
         break;
       }
       double numer = 0.0, denom = 0.0;
@@ -970,23 +998,18 @@ static bool irons_tuck_map_demean(
         numer += d2 * dd;
         denom += dd * dd;
       }
-      if (std::isfinite(denom) && denom > 1e-30) {
+      if (std::isfinite(denom) && denom > 0.0) {
         double step = numer / denom;
-        for (size_t g = 0; g < G_rest; ++g) {
-          a0[g] = a2[g] - step * (a2[g] - a1[g]);
+        if (std::isfinite(step) && step < 0.0 && step > -100.0) {
+          for (size_t g = 0; g < G_rest; ++g) {
+            a0[g] = a2[g] - step * (a2[g] - a1[g]);
+          }
+        } else {
+          a0.swap(a2);
         }
       } else {
         a0.swap(a2);
       }
-      if (cyc >= 3) {
-        if (d2_max > 0.70 * prev_d) {
-          slow_streak++;
-          if (slow_streak >= 2) break;
-        } else {
-          slow_streak = 0;
-        }
-      }
-      prev_d = d2_max;
     }
 
     // Re-sync a_big to final a0 and subtract from ym in 1 pass
@@ -1076,7 +1099,7 @@ bool solve_small_sym(
   for (int k = 0; k < P; ++k) {
     double diag_k = A[k + k * P];
     double scale = (d_orig[k] > 0.0) ? (diag_k / d_orig[k]) : 0.0;
-    if (scale <= tol || diag_k <= 0.0) continue;
+    if (!(scale > tol && diag_k > 0.0)) continue;
     int col_r = static_cast<int>(kept_out.size());
     kept_out.push_back(k);
     double lkk = std::sqrt(diag_k);
@@ -1138,8 +1161,7 @@ bool solve_small_sym(
 void compute_sandwich_meat(
     size_t n,
     size_t rank,
-    const double* X_base,
-    const int* col_offsets,
+    const double* const* X_cols,
     const double* score_res,
     bool is_cluster,
     const int32_t* cl_codes,
@@ -1150,21 +1172,45 @@ void compute_sandwich_meat(
   if (rank == 0 || n == 0) return;
 
   if (!is_cluster) {
-    for (size_t a = 0; a < rank; ++a) {
-      const double* xa = X_base + static_cast<size_t>(col_offsets[a]) * n;
-      for (size_t b = 0; b <= a; ++b) {
-        const double* xb = X_base + static_cast<size_t>(col_offsets[b]) * n;
-        double acc = 0.0;
+    constexpr size_t BLK = 1024;
 #ifdef _OPENMP
-#pragma omp parallel for reduction(+ : acc) num_threads(threads) if (n > 32768)
+#pragma omp parallel num_threads(threads) if (n > 32768)
 #endif
-        for (size_t i = 0; i < n; ++i) {
-          double sr = score_res[i];
-          acc += sr * sr * xa[i] * xb[i];
+    {
+      std::vector<double> m_loc(rank * rank, 0.0);
+      std::vector<double> s2_buf(BLK);
+      std::vector<double> s2x_buf(BLK);
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+      for (size_t i0 = 0; i0 < n; i0 += BLK) {
+        size_t len = std::min(BLK, n - i0);
+        for (size_t k = 0; k < len; ++k) {
+          double sr = score_res[i0 + k];
+          s2_buf[k] = sr * sr;
         }
-        meat_out[a + b * rank] = acc;
-        meat_out[b + a * rank] = acc;
+        for (size_t a = 0; a < rank; ++a) {
+          const double* xa = X_cols[a] + i0;
+          for (size_t k = 0; k < len; ++k) s2x_buf[k] = s2_buf[k] * xa[k];
+          for (size_t b = 0; b <= a; ++b) {
+            const double* xb = X_cols[b] + i0;
+            double acc = 0.0;
+            for (size_t k = 0; k < len; ++k) acc += s2x_buf[k] * xb[k];
+            m_loc[a + b * rank] += acc;
+          }
+        }
       }
+#ifdef _OPENMP
+#pragma omp critical
+#endif
+      {
+        for (size_t a = 0; a < rank; ++a) {
+          for (size_t b = 0; b <= a; ++b) meat_out[a + b * rank] += m_loc[a + b * rank];
+        }
+      }
+    }
+    for (size_t a = 0; a < rank; ++a) {
+      for (size_t b = 0; b < a; ++b) meat_out[b + a * rank] = meat_out[a + b * rank];
     }
   } else if (n_cl > 0 && cl_codes != nullptr) {
     std::vector<double> scores(n_cl * rank, 0.0);
@@ -1172,7 +1218,7 @@ void compute_sandwich_meat(
 #pragma omp parallel for schedule(static) num_threads(threads) if (rank > 1 && n > 16384)
 #endif
     for (size_t j = 0; j < rank; ++j) {
-      const double* xj = X_base + static_cast<size_t>(col_offsets[j]) * n;
+      const double* xj = X_cols[j];
       double* sj = scores.data() + j * n_cl;
       for (size_t i = 0; i < n; ++i) sj[cl_codes[i]] += score_res[i] * xj[i];
     }
@@ -1302,24 +1348,50 @@ static SEXP dbreg_fe_demean_impl(SEXP yx_list, SEXP fe_list, SEXP w_sexp, SEXP c
   SEXP cross_sexp = PROTECT(Rf_allocMatrix(REALSXP, static_cast<int>(M), static_cast<int>(M)));
   double* cross = REAL(cross_sexp);
   std::fill(cross, cross + M * M, 0.0);
-  for (size_t a = 0; a < M; ++a) {
-    const double* ya = st->Y.data() + a * n;
-    for (size_t b = 0; b <= a; ++b) {
-      const double* yb = st->Y.data() + b * n;
-      double acc = 0.0;
-      if (w_ptr) {
+  if (M > 0 && n > 0) {
+    constexpr size_t BLK = 1024;
 #ifdef _OPENMP
-#pragma omp parallel for reduction(+ : acc) num_threads(threads) if (n > 50000)
+#pragma omp parallel num_threads(threads) if (n > 50000)
 #endif
-        for (size_t i = 0; i < n; ++i) acc += w_ptr[i] * ya[i] * yb[i];
-      } else {
+    {
+      std::vector<double> c_loc(M * M, 0.0);
+      std::vector<double> wy_buf(w_ptr ? BLK : 0);
 #ifdef _OPENMP
-#pragma omp parallel for reduction(+ : acc) num_threads(threads) if (n > 50000)
+#pragma omp for schedule(static)
 #endif
-        for (size_t i = 0; i < n; ++i) acc += ya[i] * yb[i];
+      for (size_t i0 = 0; i0 < n; i0 += BLK) {
+        size_t len = std::min(BLK, n - i0);
+        for (size_t a = 0; a < M; ++a) {
+          const double* ya = st->Y.data() + a * n + i0;
+          if (w_ptr) {
+            for (size_t k = 0; k < len; ++k) wy_buf[k] = w_ptr[i0 + k] * ya[k];
+            for (size_t b = 0; b <= a; ++b) {
+              const double* yb = st->Y.data() + b * n + i0;
+              double acc = 0.0;
+              for (size_t k = 0; k < len; ++k) acc += wy_buf[k] * yb[k];
+              c_loc[a + b * M] += acc;
+            }
+          } else {
+            for (size_t b = 0; b <= a; ++b) {
+              const double* yb = st->Y.data() + b * n + i0;
+              double acc = 0.0;
+              for (size_t k = 0; k < len; ++k) acc += ya[k] * yb[k];
+              c_loc[a + b * M] += acc;
+            }
+          }
+        }
       }
-      cross[a + b * M] = acc;
-      cross[b + a * M] = acc;
+#ifdef _OPENMP
+#pragma omp critical
+#endif
+      {
+        for (size_t a = 0; a < M; ++a) {
+          for (size_t b = 0; b <= a; ++b) cross[a + b * M] += c_loc[a + b * M];
+        }
+      }
+    }
+    for (size_t a = 0; a < M; ++a) {
+      for (size_t b = 0; b < a; ++b) cross[b + a * M] = cross[a + b * M];
     }
   }
   for (size_t m = 1; m < M; ++m) {
@@ -1370,8 +1442,8 @@ static SEXP dbreg_fe_meat_impl(SEXP state_ptr, SEXP kept_idx_sexp, SEXP beta_sex
   const double* w_ptr = st->has_w ? st->w.data() : nullptr;
   const double* y = st->Y.data();
 
-  std::vector<int> col_offsets(P);
-  for (size_t j = 0; j < P; ++j) col_offsets[j] = kept[j] - 1;
+  std::vector<const double*> x_cols(P);
+  for (size_t j = 0; j < P; ++j) x_cols[j] = st->Y.data() + static_cast<size_t>(kept[j] - 1) * n;
 
   std::vector<double> score_res(n);
 #ifdef _OPENMP
@@ -1380,7 +1452,7 @@ static SEXP dbreg_fe_meat_impl(SEXP state_ptr, SEXP kept_idx_sexp, SEXP beta_sex
   for (size_t i = 0; i < n; ++i) {
     double yhat = 0.0;
     for (size_t j = 0; j < P; ++j) {
-      yhat += st->Y[static_cast<size_t>(col_offsets[j]) * n + i] * beta[j];
+      yhat += x_cols[j][i] * beta[j];
     }
     double r = y[i] - yhat;
     score_res[i] = w_ptr ? (w_ptr[i] * r) : r;
@@ -1388,7 +1460,7 @@ static SEXP dbreg_fe_meat_impl(SEXP state_ptr, SEXP kept_idx_sexp, SEXP beta_sex
 
   SEXP meat_sexp = PROTECT(Rf_allocMatrix(REALSXP, static_cast<int>(P), static_cast<int>(P)));
   compute_sandwich_meat(
-      n, P, st->Y.data(), col_offsets.data(), score_res.data(),
+      n, P, x_cols.data(), score_res.data(),
       is_cluster, st->cl_codes.empty() ? nullptr : st->cl_codes.data(),
       static_cast<size_t>(st->n_cl), st->threads, REAL(meat_sexp));
 
@@ -1456,6 +1528,7 @@ SEXP dbreg_fe_demean_matrix_cpp(SEXP y_mat_sexp, SEXP fe_list, SEXP w_sexp,
     std::vector<std::vector<double>> h, inv_h;
     dbreg::build_inv_weights(n, codes, sizes, w_ptr, h, inv_h);
 
+    if (TYPEOF(y_mat_sexp) != REALSXP) throw std::runtime_error("Y matrix must be double.");
     SEXP out_mat = PROTECT(Rf_allocMatrix(REALSXP, static_cast<int>(n), static_cast<int>(M)));
     if (n * M > 0) std::memcpy(REAL(out_mat), REAL(y_mat_sexp), n * M * sizeof(double));
 

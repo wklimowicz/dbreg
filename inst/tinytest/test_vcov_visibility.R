@@ -14,9 +14,11 @@ local({
     expect_equal(vcov(fit, fe = TRUE), full)
     metadata = c("type", "n_clusters", "n_params", "rss", "tss")
     for (name in metadata) expect_identical(attr(vcov(fit), name), attr(full, name))
-    oracle = fixest::feols(y ~ x | f, data = d, vcov = kind, fixef.rm = "none",
-      ssc = fixest::ssc(K.fixef = "full", K.exact = TRUE))
-    expect_equal(as.numeric(vcov(fit)), as.numeric(vcov(oracle)), tolerance = 1e-9)
+    if (requireNamespace("fixest", quietly = TRUE)) {
+      oracle = fixest::feols(y ~ x | f, data = d, vcov = kind, fixef.rm = "none",
+        ssc = fixest::ssc(K.fixef = "full", K.exact = TRUE))
+      expect_equal(as.numeric(vcov(fit)), as.numeric(vcov(oracle)), tolerance = 1e-9)
+    }
   }
   fit = dbreg(y ~ x | f, data = d, strategy = "compress")
   ref = lm(y ~ x + f, d)

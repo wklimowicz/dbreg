@@ -5,8 +5,8 @@ namespace {
 
 static void cascade_1d_separation(
     size_t n, size_t K, bool is_binomial,
-    const std::vector<double>& y_in,
-    const std::vector<double>& w_prior,
+    const double* y_in,
+    const double* w_prior,
     const std::vector<std::vector<int32_t>>& raw_codes,
     const std::vector<int32_t>& raw_sizes,
     std::vector<uint8_t>& keep_row) {
@@ -20,8 +20,9 @@ static void cascade_1d_separation(
       const int32_t* ck = raw_codes[k].data();
       for (size_t i = 0; i < n; ++i) {
         if (!keep_row[i]) continue;
-        g_wy[ck[i]] += w_prior[i] * y_in[i];
-        g_w[ck[i]] += w_prior[i];
+        double wi = w_prior ? w_prior[i] : 1.0;
+        g_wy[ck[i]] += wi * y_in[i];
+        g_w[ck[i]] += wi;
       }
       for (size_t i = 0; i < n; ++i) {
         if (!keep_row[i]) continue;
@@ -40,10 +41,10 @@ static void cascade_1d_separation(
 static void compact_active_data(
     size_t n, size_t P, size_t K,
     const std::vector<size_t>& active_idx,
-    const std::vector<double>& y_in,
-    const std::vector<double>& w_prior,
-    const std::vector<double>& off_in,
-    const std::vector<double>& X_in,
+    const double* y_in,
+    const double* w_prior,
+    const double* off_in,
+    const std::vector<const double*>& X_in_ptrs,
     const std::vector<std::vector<int32_t>>& raw_codes,
     const std::vector<int32_t>& raw_sizes,
     const std::vector<int32_t>& raw_cl,
@@ -58,17 +59,17 @@ static void compact_active_data(
     int32_t& nested_df) {
   size_t na = active_idx.size();
   y.resize(na);
-  w.resize(na);
-  offset.resize(na);
+  if (w_prior) w.resize(na); else w.clear();
+  if (off_in) offset.resize(na); else offset.clear();
   X.resize(na * P);
   for (size_t i = 0; i < na; ++i) {
     size_t src = active_idx[i];
     y[i] = y_in[src];
-    w[i] = w_prior[src];
-    offset[i] = off_in[src];
+    if (w_prior) w[i] = w_prior[src];
+    if (off_in) offset[i] = off_in[src];
   }
   for (size_t j = 0; j < P; ++j) {
-    const double* src_col = X_in.data() + j * n;
+    const double* src_col = X_in_ptrs[j];
     double* dst_col = X.data() + j * na;
     for (size_t i = 0; i < na; ++i) dst_col[i] = src_col[active_idx[i]];
   }
@@ -112,14 +113,25 @@ static void compact_active_data(
   }
 }
 
+static inline double binom_link_init(GlmFamily fam, double p) {
+  p = std::min(std::max(p, 1e-4), 1.0 - 1e-4);
+  if (fam == GlmFamily::Logit) return std::log(p / (1.0 - p));
+  if (fam == GlmFamily::Probit) return 0.62665706865775 * std::log(p / (1.0 - p));
+  return std::log(-std::log(1.0 - p));
+}
+
 static void init_eta_warm_start(
     size_t na, size_t K, GlmFamily fam,
-    const std::vector<double>& y,
-    const std::vector<double>& w,
-    const std::vector<double>& offset,
+    const double* y,
+    const double* w,
+    const double* offset,
     const std::vector<std::vector<int32_t>>& codes,
     const std::vector<int32_t>& sizes,
     double y_mean,
+    double sum_w,
+    const std::vector<const double*>& X_ptrs,
+    bool has_intercept_or_fe,
+    std::vector<double>& beta,
     std::vector<double>& eta) {
   eta.assign(na, 0.0);
   const bool is_binomial = (fam == GlmFamily::Logit || fam == GlmFamily::Probit || fam == GlmFamily::Cloglog);
@@ -130,9 +142,15 @@ static void init_eta_warm_start(
     std::vector<double> g_w_off(static_cast<size_t>(G0), 0.0);
     const int32_t* c0 = codes[0].data();
     for (size_t i = 0; i < na; ++i) {
-      g_wy[c0[i]] += w[i] * y[i];
-      g_w[c0[i]] += w[i];
-      if (fam == GlmFamily::Poisson) g_w_off[c0[i]] += w[i] * std::exp(offset[i]);
+      double wi = w ? w[i] : 1.0;
+      double oi = offset ? offset[i] : 0.0;
+      g_wy[c0[i]] += wi * y[i];
+      g_w[c0[i]] += wi;
+      if (fam == GlmFamily::Poisson) {
+        g_w_off[c0[i]] += wi * std::exp(std::min(std::max(oi, -35.0), 35.0));
+      } else if (offset) {
+        g_w_off[c0[i]] += wi * oi;
+      }
     }
     std::vector<double> g_alpha(static_cast<size_t>(G0), 0.0);
     for (int32_t g = 0; g < G0; ++g) {
@@ -141,25 +159,57 @@ static void init_eta_warm_start(
         g_alpha[g] = std::log(std::max(m_g, 1e-10));
       } else {
         double p_g = (g_w[g] > 0.0) ? (g_wy[g] / g_w[g]) : y_mean;
-        p_g = std::min(std::max(p_g, 1e-4), 1.0 - 1e-4);
-        if (fam == GlmFamily::Logit) {
-          g_alpha[g] = std::log(p_g / (1.0 - p_g));
-        } else if (fam == GlmFamily::Probit) {
-          g_alpha[g] = 0.62665706865775 * std::log(p_g / (1.0 - p_g));
-        } else {
-          g_alpha[g] = std::log(-std::log(1.0 - p_g));
-        }
+        double off_g = (offset && g_w[g] > 0.0) ? (g_w_off[g] / g_w[g]) : 0.0;
+        g_alpha[g] = binom_link_init(fam, p_g) - off_g;
       }
     }
-    for (size_t i = 0; i < na; ++i) eta[i] = offset[i] + g_alpha[c0[i]];
+    for (size_t i = 0; i < na; ++i) eta[i] = (offset ? offset[i] : 0.0) + g_alpha[c0[i]];
+  } else if (K == 0 && is_binomial && has_intercept_or_fe && !X_ptrs.empty() && !beta.empty()) {
+    bool col0_is_int = true;
+    const double* x0 = X_ptrs[0];
+    for (size_t i = 0; i < na; ++i) {
+      if (x0[i] != 1.0) { col0_is_int = false; break; }
+    }
+    if (col0_is_int) {
+      double off_mean = 0.0;
+      if (offset && sum_w > 0.0) {
+        for (size_t i = 0; i < na; ++i) off_mean += (w ? w[i] : 1.0) * offset[i];
+        off_mean /= sum_w;
+      }
+      double a0 = binom_link_init(fam, y_mean) - off_mean;
+      beta[0] = a0;
+      for (size_t i = 0; i < na; ++i) eta[i] = (offset ? offset[i] : 0.0) + a0;
+    } else {
+      for (size_t i = 0; i < na; ++i) eta[i] = offset ? offset[i] : 0.0;
+    }
   } else {
-    for (size_t i = 0; i < na; ++i) eta[i] = offset[i];
+    for (size_t i = 0; i < na; ++i) eta[i] = offset ? offset[i] : 0.0;
+  }
+}
+
+static void compute_x_unw_means(
+    size_t na, size_t P,
+    const std::vector<const double*>& X_ptrs,
+    int threads,
+    std::vector<double>& x_mean_unw) {
+  x_mean_unw.assign(P, 0.0);
+  if (na == 0 || P == 0) return;
+  double inv_na = 1.0 / static_cast<double>(na);
+  for (size_t a = 0; a < P; ++a) {
+    const double* xa = X_ptrs[a];
+    double s = 0.0;
+#ifdef _OPENMP
+#pragma omp parallel for reduction(+ : s) num_threads(threads) if (na > 32768)
+#endif
+    for (size_t i = 0; i < na; ++i) s += xa[i];
+    x_mean_unw[a] = s * inv_na;
   }
 }
 
 static void solve_wls_step(
     size_t na, size_t P, size_t K,
-    const std::vector<double>& X,
+    const std::vector<const double*>& X_ptrs,
+    const std::vector<double>& x_mean_unw,
     const std::vector<double>& W_irls,
     const std::vector<double>& z_resid,
     const std::vector<std::vector<int32_t>>& codes,
@@ -175,44 +225,75 @@ static void solve_wls_step(
     std::vector<double>& XtWX_inv,
     std::vector<int>& kept_idx) {
   std::memcpy(Y_work.data(), z_resid.data(), na * sizeof(double));
-  const double* X_eff = X.data();
+  std::vector<const double*> X_eff_ptrs(P);
   if (K > 0) {
     // When warm_x_tilde is true, Y_work + na already holds X - F * gamma_{t-1},
     // which projects to the exact same (I - P_{W_t}) X in 1-2 sweeps!
     if (P > 0 && !warm_x_tilde) {
-      std::memcpy(Y_work.data() + na, X.data(), na * P * sizeof(double));
+      for (size_t j = 0; j < P; ++j) {
+        std::memcpy(Y_work.data() + (j + 1) * na, X_ptrs[j], na * sizeof(double));
+      }
     }
     build_inv_weights(na, codes, sizes, W_irls.data(), h, inv_h);
     int inner_it = 0;
     demean_matrix_inplace(na, P + 1, K, Y_work.data(), W_irls.data(), codes, sizes, h, inv_h,
                           inner_tol, fe_max_iter, threads, inner_it);
-    X_eff = Y_work.data() + na;
+    for (size_t j = 0; j < P; ++j) X_eff_ptrs[j] = Y_work.data() + (j + 1) * na;
+  } else {
+    X_eff_ptrs = X_ptrs;
   }
 
   A.assign(P * P, 0.0);
   b_rhs.assign(P, 0.0);
   const double* z_tilde = Y_work.data();
-  for (size_t a = 0; a < P; ++a) {
-    const double* xa = X_eff + a * na;
-    double sb = 0.0;
+  if (P > 0 && na > 0) {
+    constexpr size_t BLK = 1024;
 #ifdef _OPENMP
-#pragma omp parallel for reduction(+ : sb) num_threads(threads) if (na > 32768)
+#pragma omp parallel num_threads(threads) if (na > 32768)
 #endif
-    for (size_t i = 0; i < na; ++i) sb += W_irls[i] * xa[i] * z_tilde[i];
-    b_rhs[a] = sb;
-    for (size_t b = 0; b <= a; ++b) {
-      const double* xb = X_eff + b * na;
-      double sa = 0.0;
+    {
+      std::vector<double> A_loc(P * P, 0.0);
+      std::vector<double> b_loc(P, 0.0);
+      std::vector<double> wz_buf(BLK);
+      std::vector<double> wx_buf(BLK);
 #ifdef _OPENMP
-#pragma omp parallel for reduction(+ : sa) num_threads(threads) if (na > 32768)
+#pragma omp for schedule(static)
 #endif
-      for (size_t i = 0; i < na; ++i) sa += W_irls[i] * xa[i] * xb[i];
-      A[a + b * P] = sa;
-      A[b + a * P] = sa;
+      for (size_t i0 = 0; i0 < na; i0 += BLK) {
+        size_t len = std::min(BLK, na - i0);
+        for (size_t k = 0; k < len; ++k) wz_buf[k] = W_irls[i0 + k] * z_tilde[i0 + k];
+        for (size_t a = 0; a < P; ++a) {
+          const double* xa = X_eff_ptrs[a] + i0;
+          double sb = 0.0;
+          for (size_t k = 0; k < len; ++k) {
+            sb += xa[k] * wz_buf[k];
+            wx_buf[k] = W_irls[i0 + k] * xa[k];
+          }
+          b_loc[a] += sb;
+          for (size_t b = 0; b <= a; ++b) {
+            const double* xb = X_eff_ptrs[b] + i0;
+            double sa = 0.0;
+            for (size_t k = 0; k < len; ++k) sa += wx_buf[k] * xb[k];
+            A_loc[a + b * P] += sa;
+          }
+        }
+      }
+#ifdef _OPENMP
+#pragma omp critical
+#endif
+      {
+        for (size_t a = 0; a < P; ++a) {
+          b_rhs[a] += b_loc[a];
+          for (size_t b = 0; b <= a; ++b) A[a + b * P] += A_loc[a + b * P];
+        }
+      }
+    }
+    for (size_t a = 0; a < P; ++a) {
+      for (size_t b = 0; b < a; ++b) A[b + a * P] = A[a + b * P];
     }
   }
 
-  if (K > 0) {
+  if (K > 0 && P > 0) {
     double sum_wi = 0.0;
 #ifdef _OPENMP
 #pragma omp parallel for reduction(+ : sum_wi) num_threads(threads) if (na > 32768)
@@ -220,21 +301,20 @@ static void solve_wls_step(
     for (size_t i = 0; i < na; ++i) sum_wi += W_irls[i];
     double inv_sw = (sum_wi > 0.0) ? (1.0 / sum_wi) : 0.0;
     for (size_t a = 0; a < P; ++a) {
-      const double* xraw = X.data() + a * na;
-      double sx = 0.0;
+      const double* xraw = X_ptrs[a];
+      double m0 = x_mean_unw[a];
+      double s1 = 0.0, s2 = 0.0;
 #ifdef _OPENMP
-#pragma omp parallel for reduction(+ : sx) num_threads(threads) if (na > 32768)
-#endif
-      for (size_t i = 0; i < na; ++i) sx += W_irls[i] * xraw[i];
-      double mx = sx * inv_sw;
-      double orig_var = 0.0;
-#ifdef _OPENMP
-#pragma omp parallel for reduction(+ : orig_var) num_threads(threads) if (na > 32768)
+#pragma omp parallel for reduction(+ : s1, s2) num_threads(threads) if (na > 32768)
 #endif
       for (size_t i = 0; i < na; ++i) {
-        double d = xraw[i] - mx;
-        orig_var += W_irls[i] * d * d;
+        double d = xraw[i] - m0;
+        double wd = W_irls[i] * d;
+        s1 += wd;
+        s2 += wd * d;
       }
+      double orig_var = std::max(0.0, s2 - (s1 * s1) * inv_sw);
+      double mx = m0 + s1 * inv_sw;
       double orig_ss = orig_var + sum_wi * mx * mx;
       if (orig_var <= 1e-24 * std::max(orig_ss, 1e-30) || A[a + a * P] <= collin_tol * std::max(orig_var, 1e-30)) {
         for (size_t b = 0; b < P; ++b) {
@@ -252,32 +332,36 @@ static void solve_wls_step(
 // Compute intercept-only null model intercept alpha0 when offset is non-zero
 static double fit_null_intercept_with_offset(
     size_t na, GlmFamily fam,
-    const std::vector<double>& y,
-    const std::vector<double>& w,
-    const std::vector<double>& offset,
+    const double* y,
+    const double* w,
+    const double* offset,
     double sum_w, double sum_wy) {
   if (fam == GlmFamily::Gaussian) {
     double num = 0.0;
-    for (size_t i = 0; i < na; ++i) num += w[i] * (y[i] - offset[i]);
+    for (size_t i = 0; i < na; ++i) num += (w ? w[i] : 1.0) * (y[i] - (offset ? offset[i] : 0.0));
     return (sum_w > 0.0) ? (num / sum_w) : 0.0;
   }
   if (fam == GlmFamily::Poisson) {
     double denom = 0.0;
     for (size_t i = 0; i < na; ++i) {
-      denom += w[i] * std::exp(std::min(std::max(offset[i], -35.0), 35.0));
+      double oi = offset ? offset[i] : 0.0;
+      denom += (w ? w[i] : 1.0) * std::exp(std::min(std::max(oi, -35.0), 35.0));
     }
     return std::log(std::max(sum_wy, 1e-30) / std::max(denom, 1e-30));
   }
-  // 1D Newton-Raphson for Binomial (logit / probit / cloglog) with offset
-  double p0 = std::min(std::max((sum_w > 0.0) ? (sum_wy / sum_w) : 0.5, 1e-4), 1.0 - 1e-4);
-  double alpha = (fam == GlmFamily::Logit)
-      ? std::log(p0 / (1.0 - p0))
-      : ((fam == GlmFamily::Probit) ? 0.62665706865775 * std::log(p0 / (1.0 - p0))
-                                    : std::log(-std::log(1.0 - p0)));
-  for (int it = 0; it < 25; ++it) {
+  // 1D damped Newton-Raphson for Binomial (logit / probit / cloglog) with offset
+  double off_mean = 0.0;
+  if (offset && sum_w > 0.0) {
+    for (size_t i = 0; i < na; ++i) off_mean += (w ? w[i] : 1.0) * offset[i];
+    off_mean /= sum_w;
+  }
+  double p0 = (sum_w > 0.0) ? (sum_wy / sum_w) : 0.5;
+  double alpha = binom_link_init(fam, p0) - off_mean;
+  for (int it = 0; it < 40; ++it) {
     double grad = 0.0, hess = 0.0;
     for (size_t i = 0; i < na; ++i) {
-      double ei = alpha + offset[i];
+      double wi = w ? w[i] : 1.0;
+      double ei = alpha + (offset ? offset[i] : 0.0);
       double pi = 0.5, dmu = 0.25;
       if (fam == GlmFamily::Logit) {
         ei = std::min(std::max(ei, -30.0), 30.0);
@@ -295,12 +379,11 @@ static double fit_null_intercept_with_offset(
         dmu = std::max(omp * ex, 1e-15);
       }
       double v = std::max(pi * (1.0 - pi), 1e-15);
-      double wi_i = w[i] * (dmu * dmu) / v;
-      grad += w[i] * dmu * (y[i] - pi) / v;
-      hess += wi_i;
+      grad += wi * dmu * (y[i] - pi) / v;
+      hess += wi * (dmu * dmu) / v;
     }
     if (hess <= 1e-30) break;
-    double step = grad / hess;
+    double step = std::min(std::max(grad / hess, -5.0), 5.0);
     alpha += step;
     if (std::abs(step) < 1e-12) break;
   }
@@ -339,34 +422,32 @@ static SEXP dbreg_glm_hdfe_irls_impl(
     if (Rf_length(control_sexp) >= 6 && std::isfinite(cp[5])) has_intercept_or_fe = (cp[5] != 0.0);
   }
 
-  std::vector<double> y_in(n);
-  copy_numeric_sexp(y_sexp, y_in.data(), n, "Outcome column");
+  std::vector<double> y_fb, w_fb, off_fb;
+  const double* y_in_ptr = sexp_double_ptr(y_sexp, n, y_fb, "Outcome column");
 
   // Response-domain validation
   const bool is_binomial = (fam == GlmFamily::Logit || fam == GlmFamily::Probit || fam == GlmFamily::Cloglog);
   if (fam == GlmFamily::Poisson) {
     for (size_t i = 0; i < n; ++i) {
-      if (!std::isfinite(y_in[i]) || y_in[i] < 0.0) {
+      if (!std::isfinite(y_in_ptr[i]) || y_in_ptr[i] < 0.0) {
         throw std::runtime_error("[dbglm] Poisson outcome must be finite and non-negative (y >= 0).");
       }
     }
   } else if (is_binomial) {
     for (size_t i = 0; i < n; ++i) {
-      if (!std::isfinite(y_in[i]) || y_in[i] < 0.0 || y_in[i] > 1.0) {
+      if (!std::isfinite(y_in_ptr[i]) || y_in_ptr[i] < 0.0 || y_in_ptr[i] > 1.0) {
         throw std::runtime_error("[dbglm] Binomial outcome must be finite and lie in [0, 1].");
       }
     }
   }
 
-  std::vector<double> w_prior(n, 1.0);
-  if (!Rf_isNull(w_sexp)) copy_numeric_sexp(w_sexp, w_prior.data(), n, "Weights column");
+  const double* w_in_ptr = Rf_isNull(w_sexp) ? nullptr : sexp_double_ptr(w_sexp, n, w_fb, "Weights column");
+  const double* off_in_ptr = has_offset ? sexp_double_ptr(offset_sexp, n, off_fb, "Offset column") : nullptr;
 
-  std::vector<double> off_in(n, 0.0);
-  if (has_offset) copy_numeric_sexp(offset_sexp, off_in.data(), n, "Offset column");
-
-  std::vector<double> X_in(n * P);
+  std::vector<std::vector<double>> X_fb(P);
+  std::vector<const double*> X_in_ptrs(P);
   for (size_t j = 0; j < P; ++j) {
-    copy_numeric_sexp(VECTOR_ELT(x_list, static_cast<R_xlen_t>(j)), X_in.data() + j * n, n, "Regressor column");
+    X_in_ptrs[j] = sexp_double_ptr(VECTOR_ELT(x_list, static_cast<R_xlen_t>(j)), n, X_fb[j], "Regressor column");
   }
 
   std::vector<std::vector<int32_t>> raw_codes(K);
@@ -380,51 +461,64 @@ static SEXP dbreg_glm_hdfe_irls_impl(
 
   std::vector<uint8_t> keep_row(n, 1);
   if (fixef_rm_perfect && K > 0 && (fam == GlmFamily::Poisson || is_binomial)) {
-    cascade_1d_separation(n, K, is_binomial, y_in, w_prior, raw_codes, raw_sizes, keep_row);
+    cascade_1d_separation(n, K, is_binomial, y_in_ptr, w_in_ptr, raw_codes, raw_sizes, keep_row);
   }
 
   std::vector<size_t> active_idx;
   active_idx.reserve(n);
   for (size_t i = 0; i < n; ++i) {
-    if (keep_row[i] && w_prior[i] > 0.0) active_idx.push_back(i);
+    if (keep_row[i] && (!w_in_ptr || w_in_ptr[i] > 0.0)) active_idx.push_back(i);
   }
   size_t na = active_idx.size();
   if (na == 0) throw std::runtime_error("No active observations remaining after filtering.");
 
-  std::vector<double> y, w, offset, X;
-  std::vector<std::vector<int32_t>> codes(K);
-  std::vector<int32_t> sizes(K, 0);
-  std::vector<int32_t> cl_codes;
+  std::vector<double> y_buf, w_buf, off_buf, X_buf;
+  std::vector<std::vector<int32_t>> codes_buf;
+  std::vector<int32_t> sizes_buf, cl_buf;
   int32_t n_cl = 0;
   int32_t nested_df = 0;
 
-  if (na == n && !fixef_rm_perfect) {
-    y = std::move(y_in);
-    w = std::move(w_prior);
-    offset = std::move(off_in);
-    X = std::move(X_in);
-    codes = std::move(raw_codes);
-    sizes = std::move(raw_sizes);
+  const double* y_ptr = y_in_ptr;
+  const double* w_ptr = w_in_ptr;
+  const double* off_ptr = off_in_ptr;
+  std::vector<const double*> X_ptrs = X_in_ptrs;
+  const std::vector<std::vector<int32_t>>* codes_ptr = &raw_codes;
+  const std::vector<int32_t>* sizes_ptr = &raw_sizes;
+  const int32_t* cl_ptr = raw_cl.empty() ? nullptr : raw_cl.data();
+
+  if (na == n) {
     if (!raw_cl.empty()) {
-      cl_codes = std::move(raw_cl);
-      for (size_t i = 0; i < na; ++i) if (cl_codes[i] + 1 > n_cl) n_cl = cl_codes[i] + 1;
-      nested_df = compute_nested_df(na, codes, sizes, cl_codes);
+      for (size_t i = 0; i < na; ++i) if (raw_cl[i] + 1 > n_cl) n_cl = raw_cl[i] + 1;
+      nested_df = compute_nested_df(na, *codes_ptr, *sizes_ptr, raw_cl);
     }
   } else {
-    compact_active_data(n, P, K, active_idx, y_in, w_prior, off_in, X_in,
+    compact_active_data(n, P, K, active_idx, y_in_ptr, w_in_ptr, off_in_ptr, X_in_ptrs,
                         raw_codes, raw_sizes, raw_cl,
-                        y, w, offset, X, codes, sizes, cl_codes, n_cl, nested_df);
+                        y_buf, w_buf, off_buf, X_buf, codes_buf, sizes_buf, cl_buf, n_cl, nested_df);
+    y_ptr = y_buf.data();
+    w_ptr = w_buf.empty() ? nullptr : w_buf.data();
+    off_ptr = off_buf.empty() ? nullptr : off_buf.data();
+    for (size_t j = 0; j < P; ++j) X_ptrs[j] = X_buf.data() + j * na;
+    codes_ptr = &codes_buf;
+    sizes_ptr = &sizes_buf;
+    cl_ptr = cl_buf.empty() ? nullptr : cl_buf.data();
   }
 
   double sum_w = 0.0, sum_wy = 0.0;
   for (size_t i = 0; i < na; ++i) {
-    sum_w += w[i];
-    sum_wy += w[i] * y[i];
+    double wi = w_ptr ? w_ptr[i] : 1.0;
+    sum_w += wi;
+    sum_wy += wi * y_ptr[i];
   }
   double y_mean = (sum_w > 0.0) ? (sum_wy / sum_w) : 0.5;
 
+  std::vector<double> x_mean_unw;
+  if (K > 0) compute_x_unw_means(na, P, X_ptrs, threads, x_mean_unw);
+
+  std::vector<double> beta(P, 0.0);
   std::vector<double> eta, mu(na, 0.0);
-  init_eta_warm_start(na, K, fam, y, w, offset, codes, sizes, y_mean, eta);
+  init_eta_warm_start(na, K, fam, y_ptr, w_ptr, off_ptr, *codes_ptr, *sizes_ptr, y_mean, sum_w,
+                      X_ptrs, has_intercept_or_fe, beta, eta);
 
   auto eval_deviance_and_weights = [&](std::vector<double>& W_irls, std::vector<double>& z_resid) -> double {
     double dev = 0.0;
@@ -433,8 +527,8 @@ static SEXP dbreg_glm_hdfe_irls_impl(
 #endif
     for (size_t i = 0; i < na; ++i) {
       double ei = eta[i];
-      double wi = w[i];
-      double yi = y[i];
+      double wi = w_ptr ? w_ptr[i] : 1.0;
+      double yi = y_ptr[i];
       if (fam == GlmFamily::Poisson) {
         ei = std::min(std::max(ei, -35.0), 35.0);
         double mui = std::exp(ei);
@@ -475,7 +569,7 @@ static SEXP dbreg_glm_hdfe_irls_impl(
         W_irls[i] = std::max(wi * (dmu * dmu) / v, 1e-30);
         z_resid[i] = (yi - pi) / dmu;
         double d1 = (yi > 0.0) ? (yi * std::log(yi / pi)) : 0.0;
-        double d2 = (yi < 1.0) ? ((1.0 - yi) * std::log((1.0 - yi) / (1.0 - pi))) : 0.0;
+        double d2 = (yi == 0.0) ? exp_e : ((yi < 1.0) ? ((1.0 - yi) * std::log((1.0 - yi) / (1.0 - pi))) : 0.0);
         dev += 2.0 * wi * (d1 + d2);
       } else {
         mu[i] = ei;
@@ -495,7 +589,6 @@ static SEXP dbreg_glm_hdfe_irls_impl(
   std::vector<double> eta_prev(na, 0.0);
   std::vector<double> delta_eta(na, 0.0);
 
-  std::vector<double> beta(P, 0.0);
   std::vector<double> A, b_rhs, delta_beta, XtWX_inv;
   std::vector<int> kept_idx;
   std::vector<std::vector<double>> h, inv_h;
@@ -512,7 +605,7 @@ static SEXP dbreg_glm_hdfe_irls_impl(
     outer_iters = it;
     double inner_tol = (K > 0) ? std::max(std::min(fe_tol, tol * 1e-3), std::min(1e-5, rel_change * rel_change)) : fe_tol;
 
-    solve_wls_step(na, P, K, X, W_irls, z_resid, codes, sizes, h, inv_h, Y_work,
+    solve_wls_step(na, P, K, X_ptrs, x_mean_unw, W_irls, z_resid, *codes_ptr, *sizes_ptr, h, inv_h, Y_work,
                    x_tilde_ready, inner_tol, fe_max_iter, collin_tol, threads,
                    A, b_rhs, delta_beta, XtWX_inv, kept_idx);
     x_tilde_ready = (K > 0);
@@ -524,14 +617,18 @@ static SEXP dbreg_glm_hdfe_irls_impl(
     }
 
     std::copy(eta.begin(), eta.end(), eta_prev.begin());
-    const double* X_eff = (K > 0) ? (Y_work.data() + na) : X.data();
     const double* z_tilde = Y_work.data();
+    const double* X_eff_base = (K > 0) ? (Y_work.data() + na) : nullptr;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) num_threads(threads) if (na > 32768)
 #endif
     for (size_t i = 0; i < na; ++i) {
       double x_db = 0.0;
-      for (size_t j = 0; j < P; ++j) x_db += X_eff[j * na + i] * delta_beta[j];
+      if (X_eff_base) {
+        for (size_t j = 0; j < P; ++j) x_db += X_eff_base[j * na + i] * delta_beta[j];
+      } else {
+        for (size_t j = 0; j < P; ++j) x_db += X_ptrs[j][i] * delta_beta[j];
+      }
       delta_eta[i] = (z_resid[i] - z_tilde[i]) + x_db;
       eta[i] = eta_prev[i] + delta_eta[i];
     }
@@ -567,29 +664,36 @@ static SEXP dbreg_glm_hdfe_irls_impl(
       size_t n_sep_now = 0;
       for (size_t i = 0; i < na; ++i) {
         double de = eta[i] - eta_prev[i];
-        bool sep = (y[i] <= 0.0 && eta[i] < eta_lo && de < -0.25) ||
-                   (is_binomial && y[i] >= 1.0 && eta[i] > eta_hi && de > 0.25);
+        bool sep = (y_ptr[i] <= 0.0 && eta[i] < eta_lo && de < -0.25) ||
+                   (is_binomial && y_ptr[i] >= 1.0 && eta[i] > eta_hi && de > 0.25);
         if (sep) {
           keep_row[active_idx[i]] = 0;
           n_sep_now++;
         }
       }
       if (n_sep_now > 0) {
-        cascade_1d_separation(n, K, is_binomial, y_in, w_prior, raw_codes, raw_sizes, keep_row);
+        cascade_1d_separation(n, K, is_binomial, y_in_ptr, w_in_ptr, raw_codes, raw_sizes, keep_row);
         std::vector<size_t> new_active_idx;
         new_active_idx.reserve(na);
         for (size_t i = 0; i < na; ++i) {
           size_t orig = active_idx[i];
-          if (keep_row[orig] && w_prior[orig] > 0.0) new_active_idx.push_back(orig);
+          if (keep_row[orig] && (!w_in_ptr || w_in_ptr[orig] > 0.0)) new_active_idx.push_back(orig);
         }
         if (new_active_idx.empty()) {
           throw std::runtime_error("No active observations remaining after separation trimming.");
         }
         active_idx.swap(new_active_idx);
         na = active_idx.size();
-        compact_active_data(n, P, K, active_idx, y_in, w_prior, off_in, X_in,
+        compact_active_data(n, P, K, active_idx, y_in_ptr, w_in_ptr, off_in_ptr, X_in_ptrs,
                             raw_codes, raw_sizes, raw_cl,
-                            y, w, offset, X, codes, sizes, cl_codes, n_cl, nested_df);
+                            y_buf, w_buf, off_buf, X_buf, codes_buf, sizes_buf, cl_buf, n_cl, nested_df);
+        y_ptr = y_buf.data();
+        w_ptr = w_buf.empty() ? nullptr : w_buf.data();
+        off_ptr = off_buf.empty() ? nullptr : off_buf.data();
+        for (size_t j = 0; j < P; ++j) X_ptrs[j] = X_buf.data() + j * na;
+        codes_ptr = &codes_buf;
+        sizes_ptr = &sizes_buf;
+        cl_ptr = cl_buf.empty() ? nullptr : cl_buf.data();
         mu.resize(na);
         W_irls.resize(na);
         z_resid.resize(na);
@@ -600,14 +704,17 @@ static SEXP dbreg_glm_hdfe_irls_impl(
         sum_w = 0.0;
         sum_wy = 0.0;
         for (size_t i = 0; i < na; ++i) {
-          sum_w += w[i];
-          sum_wy += w[i] * y[i];
+          double wi = w_ptr ? w_ptr[i] : 1.0;
+          sum_w += wi;
+          sum_wy += wi * y_ptr[i];
         }
         y_mean = (sum_w > 0.0) ? (sum_wy / sum_w) : 0.5;
+        compute_x_unw_means(na, P, X_ptrs, threads, x_mean_unw);
         // Reset beta and re-warm-start eta on the compacted sample so any
         // regressor that became collinear after trimming leaves zero stale bias.
         std::fill(beta.begin(), beta.end(), 0.0);
-        init_eta_warm_start(na, K, fam, y, w, offset, codes, sizes, y_mean, eta);
+        init_eta_warm_start(na, K, fam, y_ptr, w_ptr, off_ptr, *codes_ptr, *sizes_ptr, y_mean, sum_w,
+                            X_ptrs, has_intercept_or_fe, beta, eta);
         dev_old = eval_deviance_and_weights(W_irls, z_resid);
         rel_change = 1.0;
         x_tilde_ready = false;
@@ -620,7 +727,7 @@ static SEXP dbreg_glm_hdfe_irls_impl(
                     (K == 0 && !kept_idx.empty() && max_score <= score_tol && max_db < tol * 10.0);
     if (conv_now && (step_max_halvings == 0 || halvings < step_max_halvings)) {
       std::vector<double> db_final;
-      solve_wls_step(na, P, K, X, W_irls, z_resid, codes, sizes, h, inv_h, Y_work,
+      solve_wls_step(na, P, K, X_ptrs, x_mean_unw, W_irls, z_resid, *codes_ptr, *sizes_ptr, h, inv_h, Y_work,
                      x_tilde_ready, std::min(fe_tol, tol * 1e-3), fe_max_iter, collin_tol, threads,
                      A, b_rhs, db_final, XtWX_inv, kept_idx);
       for (size_t j = 0; j < P; ++j) beta[j] += db_final[j];
@@ -648,20 +755,24 @@ static SEXP dbreg_glm_hdfe_irls_impl(
 #endif
     for (size_t i = 0; i < na; ++i) s_res[i] = W_irls[i] * z_resid[i];
 
-    const double* X_eff = (K > 0) ? (Y_work.data() + na) : X.data();
+    std::vector<const double*> meat_cols(rank);
+    for (size_t j = 0; j < rank; ++j) {
+      size_t col = static_cast<size_t>(kept_idx[j]);
+      meat_cols[j] = (K > 0) ? (Y_work.data() + (col + 1) * na) : X_ptrs[col];
+    }
     compute_sandwich_meat(
-        na, rank, X_eff, kept_idx.data(), s_res.data(),
-        vcov == VcovType::Cluster, cl_codes.empty() ? nullptr : cl_codes.data(),
+        na, rank, meat_cols.data(), s_res.data(),
+        vcov == VcovType::Cluster, cl_ptr,
         static_cast<size_t>(n_cl), threads, REAL(meat_sexp));
   }
 
   SEXP levels_sexp = PROTECT(Rf_allocVector(REALSXP, static_cast<R_xlen_t>(K)));
-  for (size_t k = 0; k < K; ++k) REAL(levels_sexp)[k] = static_cast<double>(sizes[k]);
+  for (size_t k = 0; k < K; ++k) REAL(levels_sexp)[k] = static_cast<double>((*sizes_ptr)[k]);
 
   // Exact null deviance (including intercept + offset when has_offset && has_intercept_or_fe)
   double alpha0 = 0.0;
   if (has_intercept_or_fe && has_offset) {
-    alpha0 = fit_null_intercept_with_offset(na, fam, y, w, offset, sum_w, sum_wy);
+    alpha0 = fit_null_intercept_with_offset(na, fam, y_ptr, w_ptr, off_ptr, sum_w, sum_wy);
   }
   double null_dev = 0.0;
   double loglik = 0.0;
@@ -670,13 +781,14 @@ static SEXP dbreg_glm_hdfe_irls_impl(
 #pragma omp parallel for reduction(+ : null_dev, loglik, sum_log_w) num_threads(threads) if (na > 32768)
 #endif
   for (size_t i = 0; i < na; ++i) {
-    double wi = w[i];
-    double yi = y[i];
-    if (wi > 0.0) sum_log_w += std::log(wi);
+    double wi = w_ptr ? w_ptr[i] : 1.0;
+    double yi = y_ptr[i];
+    double oi = off_ptr ? off_ptr[i] : 0.0;
+    if (fam == GlmFamily::Gaussian && wi > 0.0) sum_log_w += std::log(wi);
     if (fam == GlmFamily::Poisson) {
       double mui0 = has_intercept_or_fe
-          ? (has_offset ? std::exp(std::min(std::max(alpha0 + offset[i], -35.0), 35.0)) : std::max(y_mean, 1e-30))
-          : std::exp(std::min(std::max(offset[i], -35.0), 35.0));
+          ? (has_offset ? std::exp(std::min(std::max(alpha0 + oi, -35.0), 35.0)) : std::max(y_mean, 1e-30))
+          : std::exp(std::min(std::max(oi, -35.0), 35.0));
       double term = (yi > 0.0) ? (yi * std::log(yi / mui0)) : 0.0;
       null_dev += 2.0 * wi * (term - (yi - mui0));
       double eta_i = std::min(std::max(eta[i], -35.0), 35.0);
@@ -687,7 +799,7 @@ static SEXP dbreg_glm_hdfe_irls_impl(
       if (has_intercept_or_fe && !has_offset) {
         pi0 = std::min(std::max(y_mean, 1e-15), 1.0 - 1e-15);
       } else {
-        double e0 = (has_intercept_or_fe ? alpha0 : 0.0) + offset[i];
+        double e0 = (has_intercept_or_fe ? alpha0 : 0.0) + oi;
         if (fam == GlmFamily::Logit) {
           e0 = std::min(std::max(e0, -30.0), 30.0);
           pi0 = 1.0 / (1.0 + std::exp(-e0));
@@ -706,7 +818,7 @@ static SEXP dbreg_glm_hdfe_irls_impl(
       double pi = std::min(std::max(mu[i], 1e-15), 1.0 - 1e-15);
       loglik += wi * (yi * std::log(pi) + (1.0 - yi) * std::log(1.0 - pi));
     } else {
-      double mu0 = has_intercept_or_fe ? (has_offset ? (alpha0 + offset[i]) : y_mean) : offset[i];
+      double mu0 = has_intercept_or_fe ? (has_offset ? (alpha0 + oi) : y_mean) : oi;
       double r = yi - mu0;
       null_dev += wi * r * r;
     }
@@ -748,7 +860,7 @@ static SEXP dbreg_glm_hdfe_irls_impl(
   if (na == n && !fixef_rm_perfect) {
     for (size_t i = 0; i < n; ++i) LOGICAL(keep_sexp)[i] = TRUE;
   } else {
-    for (size_t i = 0; i < n; ++i) LOGICAL(keep_sexp)[i] = (keep_row[i] && w_prior[i] > 0.0) ? TRUE : FALSE;
+    for (size_t i = 0; i < n; ++i) LOGICAL(keep_sexp)[i] = (keep_row[i] && (!w_in_ptr || w_in_ptr[i] > 0.0)) ? TRUE : FALSE;
   }
   SET_VECTOR_ELT(out, 11, keep_sexp);
   SET_VECTOR_ELT(out, 12, Rf_ScalarReal(loglik));

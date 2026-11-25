@@ -167,9 +167,7 @@ execute_dbglm_sql_moments = function(inputs, xvars_sql, xvar_names) {
     )
   }
   init_df = tryCatch(dbGetQuery(conn, build_init_sql(want_lgamma)), error = function(e) NULL)
-  if (is.null(init_df) && want_lgamma) {
-    init_df = dbGetQuery(conn, build_init_sql(FALSE))
-  } else if (is.null(init_df)) {
+  if (is.null(init_df)) {
     init_df = dbGetQuery(conn, build_init_sql(FALSE))
   }
 
@@ -314,9 +312,16 @@ execute_dbglm_sql_moments = function(inputs, xvars_sql, xvar_names) {
          (length(kept_names) > 0L && max_score <= score_tol && max_step < sqrt(tol)))) {
       # Refresh XtWX_inv at converged beta from cur[["H"]] (already evaluated, 0 extra scans)
       collin_f = detect_collinearity(cur[["H"]], matrix(cur[["g"]], ncol = 1L), tol = collin_tol, verbose = FALSE)
+      sol_f = solve_with_fallback(collin_f[["XtX"]], collin_f[["Xty"]])
+      if (!identical(collin_f[["keep_names"]], kept_names)) {
+        delta_f = rep(0.0, p)
+        names(delta_f) = all_x_names
+        delta_f[collin_f[["keep_names"]]] = as.numeric(sol_f[["betahat"]])
+        beta = beta + delta_f
+      }
       kept_names = collin_f[["keep_names"]]
       dropped_names = collin_f[["drop_names"]]
-      XtWX_inv = solve_with_fallback(collin_f[["XtX"]], collin_f[["Xty"]])[["XtX_inv"]]
+      XtWX_inv = sol_f[["XtX_inv"]]
       converged = TRUE
       break
     }
@@ -362,6 +367,10 @@ execute_dbglm_sql_moments = function(inputs, xvars_sql, xvar_names) {
     )[[1L]]
     if (identical(vcov_type_req, "cluster")) {
       n_clusters = as.integer(attr(meat_mat, "n_clusters"))
+    }
+    meat_mat = meat_mat[kept_names, kept_names, drop = FALSE]
+    if (identical(vcov_type_req, "cluster")) {
+      attr(meat_mat, "n_clusters") = n_clusters
     }
   }
 

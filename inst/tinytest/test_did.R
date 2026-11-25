@@ -1,3 +1,6 @@
+if (!requireNamespace("fixest", quietly = TRUE)) {
+  exit_file("fixest not installed")
+}
 library(fixest)
 library(dbreg)
 

@@ -688,7 +688,7 @@ execute_cell_moments_fast = function(inputs, xvars_sql, xvar_names) {
       Y_raw,
       codes,
       w,
-      as.numeric(getOption("dbreg.ap_tol", 1e-11)),
+      as.numeric(getOption("dbreg.ap_tol", 1e-10)),
       as.integer(getOption("dbreg.fe_max_iter", 10000L)),
       threads,
       PACKAGE = "dbreg"
@@ -1355,9 +1355,9 @@ execute_compress_strategy = function(inputs) {
   all_coef_names = rownames(coeftable)
   fe_dummy_names = character(0)
   if (length(fe)) {
-    fe_dummy_names = unlist(lapply(fe, function(f) {
+    fe_dummy_names = standardize_coef_names(unlist(lapply(fe, function(f) {
       paste0(f, levels(compressed_dat[[f]]))
-    }), use.names = FALSE)
+    }), use.names = FALSE))
   }
   coef_names = setdiff(all_coef_names, c("(Intercept)", fe_dummy_names))
 

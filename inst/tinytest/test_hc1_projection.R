@@ -74,7 +74,7 @@ local({
 })
 
 # Public weighted HC1 regression/IV contracts against independent estimators.
-local({
+if (requireNamespace("fixest", quietly = TRUE)) local({
   set.seed(921)
   d = data.frame(x = rnorm(180), z = rnorm(180), w = runif(180, .4, 2))
   d[["endog"]] = .4*d[["x"]] + d[["z"]] + rnorm(180)

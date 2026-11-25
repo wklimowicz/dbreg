@@ -139,14 +139,28 @@ bool solve_small_sym(
 void compute_sandwich_meat(
     size_t n,
     size_t rank,
-    const double* X_base,
-    const int* col_offsets,
+    const double* const* X_cols,
     const double* score_res,
     bool is_cluster,
     const int32_t* cl_codes,
     size_t n_cl,
     int threads,
     double* meat_out);
+
+inline const double* sexp_double_ptr(SEXP s, size_t len, std::vector<double>& fallback, const char* label) {
+  if (TYPEOF(s) == REALSXP) return REAL(s);
+  fallback.resize(len);
+  if (TYPEOF(s) == INTSXP) {
+    const int* p = INTEGER(s);
+    for (size_t i = 0; i < len; ++i) fallback[i] = static_cast<double>(p[i]);
+  } else if (TYPEOF(s) == LGLSXP) {
+    const int* p = LOGICAL(s);
+    for (size_t i = 0; i < len; ++i) fallback[i] = static_cast<double>(p[i]);
+  } else {
+    throw std::runtime_error(std::string(label) + " must be numeric.");
+  }
+  return fallback.data();
+}
 
 inline void copy_numeric_sexp(SEXP s, double* dst, size_t len, const char* label) {
   if (TYPEOF(s) == REALSXP) {

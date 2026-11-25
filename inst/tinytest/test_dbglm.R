@@ -6,7 +6,6 @@ if (!requireNamespace("fixest", quietly = TRUE)) {
 library(fixest)
 fixest::setFixest_nthreads(1L)
 old_opt = options(dbreg.threads = 2L)
-on.exit(options(old_opt), add = TRUE)
 
 set.seed(42)
 
@@ -207,6 +206,31 @@ fx_bsep <- suppressMessages(feglm(y ~ x1 + x2 | unit_id + period_id, data = df_b
 db_bsep <- dbglm(y ~ x1 + x2 | unit_id + period_id, data = df_bsep, family = binomial("cloglog"), fixef_rm = "perfect_fit")
 expect_equal(nobs(db_bsep), fx_bsep$nobs)
 expect_equal(as.numeric(coef(db_bsep)), as.numeric(coef(fx_bsep)), tolerance = 1e-5)
+
+# 14. Binomial models with moderate/large offsets (null.deviance + convergence)
+set.seed(14)
+df_off <- data.frame(
+  x = rnorm(200),
+  off_p = 8.0,
+  off_c = 5.0,
+  y = rbinom(200, 1, 0.5)
+)
+for (cfg in list(list(fam = binomial("probit"), off = "off_p"), list(fam = binomial("cloglog"), off = "off_c"))) {
+  g_ref <- glm(y ~ x + offset(df_off[[cfg$off]]), data = df_off, family = cfg$fam)
+  g_db <- dbglm(y ~ x, data = df_off, family = cfg$fam, offset = cfg$off, strategy = "demean")
+  expect_true(g_db$converged)
+  expect_equal(as.numeric(coef(g_db)), as.numeric(coef(g_ref)), tolerance = 1e-5)
+  expect_equal(g_db$null.deviance, g_ref$null.deviance, tolerance = 1e-4)
+}
+
+# 15. predict.dbglm() on 1-row newdata with non-syntactic factor column name
+df_ns <- data.frame(y = rpois(60, 3), "my.grp" = rep(c("A", "B", "C"), 20), check.names = FALSE)
+fit_ns <- dbglm(y ~ my.grp, data = df_ns, family = poisson())
+expect_true("my.grp" %in% names(fit_ns$factor_levels))
+pred_ns <- predict(fit_ns, newdata = data.frame("my.grp" = "A", check.names = FALSE), type = "response")
+expect_true(is.numeric(pred_ns) && length(pred_ns) == 1L && is.finite(pred_ns))
+
+options(old_opt)
 
 
 

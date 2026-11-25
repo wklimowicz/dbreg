@@ -38,7 +38,8 @@ compute_vcov = function(
     }
     if (is.null(n_params)) n_params = ncol(XtX_inv)
     # CR1 small-sample correction: (G/(G-1)) * ((N-1)/max(N-K, 1)), as in fixest
-    scale_cr1 = (n_clusters / (n_clusters - 1)) * ((nobs_orig - 1) / max(nobs_orig - n_params, 1))
+    g_fac = if (n_clusters > 1) n_clusters / (n_clusters - 1) else 1
+    scale_cr1 = g_fac * ((nobs_orig - 1) / max(nobs_orig - n_params, 1))
     vcov_mat = scale_cr1 * (XtX_inv %*% meat %*% XtX_inv)
     attr(vcov_mat, "type") = "cluster"
     attr(vcov_mat, "n_clusters") = n_clusters

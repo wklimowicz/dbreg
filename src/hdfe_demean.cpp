@@ -801,6 +801,234 @@ static bool schur_pcg_demean(
   return all_converged != 0;
 }
 
+// Matrix-free alpha-space Irons-Tuck accelerated MAP for K >= 2 FEs.
+// Uses only O(G_big + G_rest) scratch per column (fits in L2/L3 cache) and
+// avoids O(G_rest^2) Schur assembly on well-connected multi-way panels.
+// Any column that stalls (e.g., cyclic graphs) writes its partial projection
+// back to Y and falls through to schur_pcg_demean().
+static bool irons_tuck_map_demean(
+    size_t n, size_t M, size_t K,
+    double* Y, const double* w,
+    const std::vector<std::vector<int32_t>>& codes,
+    const std::vector<int32_t>& sizes,
+    const std::vector<std::vector<double>>& inv_h,
+    double tol, int max_cycles, int threads, int& out_iters) {
+  size_t big_k = 0;
+  for (size_t k = 1; k < K; ++k) {
+    if (sizes[k] > sizes[big_k]) big_k = k;
+  }
+  std::vector<size_t> rest_k;
+  for (size_t k = 0; k < K; ++k) {
+    if (k != big_k) rest_k.push_back(k);
+  }
+  std::vector<size_t> rest_off;
+  size_t G_rest = 0;
+  for (size_t k : rest_k) {
+    rest_off.push_back(G_rest);
+    G_rest += static_cast<size_t>(sizes[k]);
+  }
+  size_t G_big = static_cast<size_t>(sizes[big_k]);
+  size_t R = rest_k.size();
+  const int32_t* c_big = codes[big_k].data();
+  const double* ih_big = inv_h[big_k].data();
+
+  int all_conv = 1;
+  int max_it_used = 0;
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) reduction(&& : all_conv) reduction(max : max_it_used) num_threads(std::min<int>(threads, static_cast<int>(M))) if (M > 1 && n > 4096)
+#endif
+  for (size_t m = 0; m < M; ++m) {
+    double* ym = Y + m * n;
+    std::vector<double> b_big(G_big, 0.0);
+    std::vector<double> b_rest(G_rest, 0.0);
+    if (w) {
+      for (size_t i = 0; i < n; ++i) b_big[c_big[i]] += w[i] * ym[i];
+    } else {
+      for (size_t i = 0; i < n; ++i) b_big[c_big[i]] += ym[i];
+    }
+    for (size_t r = 0; r < R; ++r) {
+      const int32_t* cr = codes[rest_k[r]].data();
+      double* br = b_rest.data() + rest_off[r];
+      if (w) {
+        for (size_t i = 0; i < n; ++i) br[cr[i]] += w[i] * ym[i];
+      } else {
+        for (size_t i = 0; i < n; ++i) br[cr[i]] += ym[i];
+      }
+    }
+
+    std::vector<double> a_big(G_big, 0.0);
+    std::vector<double> a0(G_rest, 0.0);
+    std::vector<double> a1(G_rest, 0.0);
+    std::vector<double> a2(G_rest, 0.0);
+    std::vector<double> acc_big(G_big, 0.0);
+
+    // One Gauss-Seidel cycle: update a_big from a_in, then update each FE in rest sequentially
+    auto gs_cycle = [&](const std::vector<double>& a_in, std::vector<double>& a_out) -> double {
+      std::fill(acc_big.begin(), acc_big.end(), 0.0);
+      if (R == 1) {
+        const int32_t* c0 = codes[rest_k[0]].data();
+        const double* ai = a_in.data();
+        if (w) {
+          for (size_t i = 0; i < n; ++i) acc_big[c_big[i]] += w[i] * ai[c0[i]];
+        } else {
+          for (size_t i = 0; i < n; ++i) acc_big[c_big[i]] += ai[c0[i]];
+        }
+        for (size_t g = 0; g < G_big; ++g) a_big[g] = (b_big[g] - acc_big[g]) * ih_big[g];
+
+        std::fill(a_out.begin(), a_out.end(), 0.0);
+        if (w) {
+          for (size_t i = 0; i < n; ++i) a_out[c0[i]] += w[i] * a_big[c_big[i]];
+        } else {
+          for (size_t i = 0; i < n; ++i) a_out[c0[i]] += a_big[c_big[i]];
+        }
+        const double* ih0 = inv_h[rest_k[0]].data();
+        double max_d = 0.0;
+        for (size_t g = 0; g < G_rest; ++g) {
+          double v = (b_rest[g] - a_out[g]) * ih0[g];
+          double d = std::abs(v - a_in[g]);
+          if (d > max_d) max_d = d;
+          a_out[g] = v;
+        }
+        return max_d;
+      }
+
+      // General R >= 2
+      if (w) {
+        for (size_t i = 0; i < n; ++i) {
+          double s = 0.0;
+          for (size_t r = 0; r < R; ++r) s += a_in[rest_off[r] + static_cast<size_t>(codes[rest_k[r]][i])];
+          acc_big[c_big[i]] += w[i] * s;
+        }
+      } else {
+        for (size_t i = 0; i < n; ++i) {
+          double s = 0.0;
+          for (size_t r = 0; r < R; ++r) s += a_in[rest_off[r] + static_cast<size_t>(codes[rest_k[r]][i])];
+          acc_big[c_big[i]] += s;
+        }
+      }
+      for (size_t g = 0; g < G_big; ++g) a_big[g] = (b_big[g] - acc_big[g]) * ih_big[g];
+
+      a_out = a_in;
+      double max_d = 0.0;
+      for (size_t r = 0; r < R; ++r) {
+        size_t off = rest_off[r];
+        size_t Gr = static_cast<size_t>(sizes[rest_k[r]]);
+        const int32_t* cr = codes[rest_k[r]].data();
+        const double* ihr = inv_h[rest_k[r]].data();
+        std::vector<double> acc_r(Gr, 0.0);
+        if (w) {
+          for (size_t i = 0; i < n; ++i) {
+            double s = a_big[c_big[i]];
+            for (size_t r2 = 0; r2 < R; ++r2) {
+              if (r2 != r) s += a_out[rest_off[r2] + static_cast<size_t>(codes[rest_k[r2]][i])];
+            }
+            acc_r[cr[i]] += w[i] * s;
+          }
+        } else {
+          for (size_t i = 0; i < n; ++i) {
+            double s = a_big[c_big[i]];
+            for (size_t r2 = 0; r2 < R; ++r2) {
+              if (r2 != r) s += a_out[rest_off[r2] + static_cast<size_t>(codes[rest_k[r2]][i])];
+            }
+            acc_r[cr[i]] += s;
+          }
+        }
+        for (size_t g = 0; g < Gr; ++g) {
+          double v = (b_rest[off + g] - acc_r[g]) * ihr[g];
+          double d = std::abs(v - a_out[off + g]);
+          if (d > max_d) max_d = d;
+          a_out[off + g] = v;
+        }
+      }
+      return max_d;
+    };
+
+    bool col_conv = false;
+    double prev_d = std::numeric_limits<double>::infinity();
+    int slow_streak = 0;
+
+    for (int cyc = 1; cyc <= max_cycles; ++cyc) {
+      if (cyc * 2 > max_it_used) max_it_used = cyc * 2;
+      double d1_max = gs_cycle(a0, a1);
+      if (d1_max <= tol) {
+        a0.swap(a1);
+        col_conv = true;
+        break;
+      }
+      double d2_max = gs_cycle(a1, a2);
+      if (d2_max <= tol) {
+        a0.swap(a2);
+        col_conv = true;
+        break;
+      }
+      double numer = 0.0, denom = 0.0;
+      for (size_t g = 0; g < G_rest; ++g) {
+        double d1 = a1[g] - a0[g];
+        double d2 = a2[g] - a1[g];
+        double dd = d2 - d1;
+        numer += d2 * dd;
+        denom += dd * dd;
+      }
+      if (std::isfinite(denom) && denom > 1e-30) {
+        double step = numer / denom;
+        for (size_t g = 0; g < G_rest; ++g) {
+          a0[g] = a2[g] - step * (a2[g] - a1[g]);
+        }
+      } else {
+        a0.swap(a2);
+      }
+      if (cyc >= 3) {
+        if (d2_max > 0.70 * prev_d) {
+          slow_streak++;
+          if (slow_streak >= 2) break;
+        } else {
+          slow_streak = 0;
+        }
+      }
+      prev_d = d2_max;
+    }
+
+    // Re-sync a_big to final a0 and subtract from ym in 1 pass
+    std::fill(acc_big.begin(), acc_big.end(), 0.0);
+    if (R == 1) {
+      const int32_t* c0 = codes[rest_k[0]].data();
+      if (w) {
+        for (size_t i = 0; i < n; ++i) acc_big[c_big[i]] += w[i] * a0[c0[i]];
+      } else {
+        for (size_t i = 0; i < n; ++i) acc_big[c_big[i]] += a0[c0[i]];
+      }
+      for (size_t g = 0; g < G_big; ++g) a_big[g] = (b_big[g] - acc_big[g]) * ih_big[g];
+      for (size_t i = 0; i < n; ++i) ym[i] -= (a_big[c_big[i]] + a0[c0[i]]);
+    } else {
+      if (w) {
+        for (size_t i = 0; i < n; ++i) {
+          double s = 0.0;
+          for (size_t r = 0; r < R; ++r) s += a0[rest_off[r] + static_cast<size_t>(codes[rest_k[r]][i])];
+          acc_big[c_big[i]] += w[i] * s;
+        }
+      } else {
+        for (size_t i = 0; i < n; ++i) {
+          double s = 0.0;
+          for (size_t r = 0; r < R; ++r) s += a0[rest_off[r] + static_cast<size_t>(codes[rest_k[r]][i])];
+          acc_big[c_big[i]] += s;
+        }
+      }
+      for (size_t g = 0; g < G_big; ++g) a_big[g] = (b_big[g] - acc_big[g]) * ih_big[g];
+      for (size_t i = 0; i < n; ++i) {
+        double s = a_big[c_big[i]];
+        for (size_t r = 0; r < R; ++r) s += a0[rest_off[r] + static_cast<size_t>(codes[rest_k[r]][i])];
+        ym[i] -= s;
+      }
+    }
+
+    if (!col_conv) all_conv = 0;
+  }
+
+  out_iters = max_it_used;
+  return all_conv != 0;
+}
+
 bool demean_matrix_inplace(
     size_t n, size_t M, size_t K,
     double* Y, const double* w_ptr,
@@ -817,19 +1045,16 @@ bool demean_matrix_inplace(
     iters = 1;
     return true;
   }
-  std::vector<double> gsum;
-  double prev_upd = 0.0;
-  for (int it = 1; it <= std::min(3, max_iter); ++it) {
-    iters = it;
-    double upd = map_sweep(n, M, K, Y, w_ptr, codes, sizes, inv_h, gsum, threads);
-    if (upd <= tol) return true;
-    if (it >= 2 && prev_upd > 0.0 && upd > 0.20 * prev_upd) break;
-    prev_upd = upd;
+  int map_iters = 0;
+  if (irons_tuck_map_demean(n, M, K, Y, w_ptr, codes, sizes, inv_h,
+                            tol, std::min(25, std::max(1, max_iter / 2)), threads, map_iters)) {
+    iters = map_iters;
+    return true;
   }
   int pcg_iters = 0;
   bool conv = schur_pcg_demean(n, M, K, Y, w_ptr, codes, sizes, h, inv_h,
                                tol, max_iter, threads, pcg_iters);
-  iters += pcg_iters;
+  iters = map_iters + pcg_iters;
   return conv;
 }
 

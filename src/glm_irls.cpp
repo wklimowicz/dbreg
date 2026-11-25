@@ -167,6 +167,7 @@ static void solve_wls_step(
     std::vector<std::vector<double>>& h,
     std::vector<std::vector<double>>& inv_h,
     std::vector<double>& Y_work,
+    bool warm_x_tilde,
     double inner_tol, int fe_max_iter, double collin_tol, int threads,
     std::vector<double>& A,
     std::vector<double>& b_rhs,
@@ -176,7 +177,11 @@ static void solve_wls_step(
   std::memcpy(Y_work.data(), z_resid.data(), na * sizeof(double));
   const double* X_eff = X.data();
   if (K > 0) {
-    if (P > 0) std::memcpy(Y_work.data() + na, X.data(), na * P * sizeof(double));
+    // When warm_x_tilde is true, Y_work + na already holds X - F * gamma_{t-1},
+    // which projects to the exact same (I - P_{W_t}) X in 1-2 sweeps!
+    if (P > 0 && !warm_x_tilde) {
+      std::memcpy(Y_work.data() + na, X.data(), na * P * sizeof(double));
+    }
     build_inv_weights(na, codes, sizes, W_irls.data(), h, inv_h);
     int inner_it = 0;
     demean_matrix_inplace(na, P + 1, K, Y_work.data(), W_irls.data(), codes, sizes, h, inv_h,
@@ -209,14 +214,23 @@ static void solve_wls_step(
 
   if (K > 0) {
     double sum_wi = 0.0;
+#ifdef _OPENMP
+#pragma omp parallel for reduction(+ : sum_wi) num_threads(threads) if (na > 32768)
+#endif
     for (size_t i = 0; i < na; ++i) sum_wi += W_irls[i];
     double inv_sw = (sum_wi > 0.0) ? (1.0 / sum_wi) : 0.0;
     for (size_t a = 0; a < P; ++a) {
       const double* xraw = X.data() + a * na;
       double sx = 0.0;
+#ifdef _OPENMP
+#pragma omp parallel for reduction(+ : sx) num_threads(threads) if (na > 32768)
+#endif
       for (size_t i = 0; i < na; ++i) sx += W_irls[i] * xraw[i];
       double mx = sx * inv_sw;
       double orig_var = 0.0;
+#ifdef _OPENMP
+#pragma omp parallel for reduction(+ : orig_var) num_threads(threads) if (na > 32768)
+#endif
       for (size_t i = 0; i < na; ++i) {
         double d = xraw[i] - mx;
         orig_var += W_irls[i] * d * d;
@@ -492,13 +506,16 @@ static SEXP dbreg_glm_hdfe_irls_impl(
   int outer_iters = 0;
   int sep_rounds = 0;
 
+  bool x_tilde_ready = false;
+
   for (int it = 1; it <= max_iter; ++it) {
     outer_iters = it;
     double inner_tol = (K > 0) ? std::max(std::min(fe_tol, tol * 1e-3), std::min(1e-5, rel_change * rel_change)) : fe_tol;
 
     solve_wls_step(na, P, K, X, W_irls, z_resid, codes, sizes, h, inv_h, Y_work,
-                   inner_tol, fe_max_iter, collin_tol, threads,
+                   x_tilde_ready, inner_tol, fe_max_iter, collin_tol, threads,
                    A, b_rhs, delta_beta, XtWX_inv, kept_idx);
+    x_tilde_ready = (K > 0);
 
     double max_score = 0.0;
     for (int idx : kept_idx) {
@@ -593,6 +610,7 @@ static SEXP dbreg_glm_hdfe_irls_impl(
         init_eta_warm_start(na, K, fam, y, w, offset, codes, sizes, y_mean, eta);
         dev_old = eval_deviance_and_weights(W_irls, z_resid);
         rel_change = 1.0;
+        x_tilde_ready = false;
         sep_rounds++;
         continue;
       }
@@ -603,7 +621,7 @@ static SEXP dbreg_glm_hdfe_irls_impl(
     if (conv_now && (step_max_halvings == 0 || halvings < step_max_halvings)) {
       std::vector<double> db_final;
       solve_wls_step(na, P, K, X, W_irls, z_resid, codes, sizes, h, inv_h, Y_work,
-                     std::min(fe_tol, tol * 1e-3), fe_max_iter, collin_tol, threads,
+                     x_tilde_ready, std::min(fe_tol, tol * 1e-3), fe_max_iter, collin_tol, threads,
                      A, b_rhs, db_final, XtWX_inv, kept_idx);
       for (size_t j = 0; j < P; ++j) beta[j] += db_final[j];
       converged = true;

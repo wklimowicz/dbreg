@@ -312,6 +312,7 @@ dbglm = function(
   xvars_sql = sql_design[["select_exprs"]]
   xvar_names = sql_design[["aliases"]]
   inputs[["factor_levels"]] = sql_design[["factor_levels"]]
+  inputs[["term_specs"]] = sql_design[["term_specs"]]
   register_factor_display(inputs, sql_design[["factor_levels"]], sql_design[["level_aliases"]], sql_design[["i_columns"]])
 
   result = execute_dbglm_fit(inputs, xvars_sql, xvar_names)
@@ -460,6 +461,30 @@ execute_dbglm_fit = function(inputs, xvars_sql, xvar_names) {
     return(execute_dbglm_sql_moments(inputs, xvars_sql, xvar_names))
   }
 
+  # Build compact fetch plan: sparse factor / X:factor terms fetch only their
+  # base numeric & categorical columns instead of expanding one-hot columns in SQL.
+  term_specs = inputs[["term_specs"]]
+  use_compact_x = !isTRUE(inputs[["sql_only"]]) &&
+                  !isTRUE(inputs[["data_only"]]) &&
+                  length(term_specs) > 0L &&
+                  any(vapply(term_specs, function(s) identical(s[["type"]], "sparse_factor"), logical(1)))
+
+  compact_num_vars = character(0)
+  compact_cat_vars = character(0)
+  compact_dense_sql = character(0)
+  if (use_compact_x) {
+    for (sp in term_specs) {
+      if (identical(sp[["type"]], "sparse_factor")) {
+        compact_cat_vars = c(compact_cat_vars, sp[["cat"]])
+        if (!is.null(sp[["val"]])) compact_num_vars = c(compact_num_vars, sp[["val"]])
+      } else {
+        compact_dense_sql = c(compact_dense_sql, sp[["sql"]])
+      }
+    }
+    compact_num_vars = unique(compact_num_vars)
+    compact_cat_vars = unique(compact_cat_vars)
+  }
+
   # Guard against unbounded full-table pulls for client-side C++ IRLS
   if (!isTRUE(inputs[["sql_only"]]) && !isTRUE(inputs[["data_only"]])) {
     n_est = if (!is.null(inputs[["data"]])) as.numeric(nrow(inputs[["data"]])) else {
@@ -483,7 +508,12 @@ execute_dbglm_fit = function(inputs, xvars_sql, xvar_names) {
         )
       }
     } else if (is.finite(n_est)) {
-      ncols_fetch = 1L + length(xvar_names) + length(fe) + (!is.null(weights)) + (!is.null(offset)) + (!is.null(cluster_var))
+      n_x_fetch = if (use_compact_x) {
+        length(compact_dense_sql) + length(compact_num_vars) + length(setdiff(compact_cat_vars, fe))
+      } else {
+        length(xvar_names)
+      }
+      ncols_fetch = 1L + n_x_fetch + length(fe) + (!is.null(weights)) + (!is.null(offset)) + (!is.null(cluster_var))
       mem_budget = getOption("dbreg.local_solver_max_bytes", 2.5e9)
       if (n_est * ncols_fetch * 8 > mem_budget) {
         stop(
@@ -498,31 +528,75 @@ execute_dbglm_fit = function(inputs, xvars_sql, xvar_names) {
   }
 
   # 3. Row-level C++17 / OpenMP HDFE-IRLS solver
-  x_cols = if (length(xvar_names)) paste0("__x", seq_along(xvar_names)) else character(0)
   fe_cols = if (length(fe)) paste0("__fe", seq_along(fe)) else character(0)
   cast_dbl = function(x) sql_cast_double(x, conn)
-  sel = c(
-    paste0(cast_dbl(yvar), " AS __y"),
-    if (length(x_cols)) sprintf("%s AS %s", vapply(xvars_sql, cast_dbl, character(1)), x_cols),
-    if (length(fe_cols)) sprintf("%s AS %s", fe, fe_cols),
-    if (!is.null(weights)) paste0(cast_dbl(weights), " AS __w"),
-    if (!is.null(offset)) paste0(cast_dbl(offset), " AS __off"),
-    if (!is.null(cluster_var)) paste0(cluster_var, " AS __cl")
-  )
-  sql = paste0("SELECT ", paste(sel, collapse = ", "), " ", from_statement)
-  if (isTRUE(inputs[["sql_only"]])) {
-    return(sql)
+  if (use_compact_x) {
+    extra_cats = setdiff(compact_cat_vars, fe)
+    num_aliases = if (length(compact_num_vars)) paste0("__xn", seq_along(compact_num_vars)) else character(0)
+    cat_aliases = if (length(extra_cats)) paste0("__xc", seq_along(extra_cats)) else character(0)
+    dense_aliases = if (length(compact_dense_sql)) paste0("__xd", seq_along(compact_dense_sql)) else character(0)
+    sel = c(
+      paste0(cast_dbl(yvar), " AS __y"),
+      if (length(dense_aliases)) sprintf("%s AS %s", vapply(compact_dense_sql, cast_dbl, character(1)), dense_aliases),
+      if (length(num_aliases)) sprintf("%s AS %s", vapply(compact_num_vars, cast_dbl, character(1)), num_aliases),
+      if (length(cat_aliases)) sprintf("%s AS %s", extra_cats, cat_aliases),
+      if (length(fe_cols)) sprintf("%s AS %s", fe, fe_cols),
+      if (!is.null(weights)) paste0(cast_dbl(weights), " AS __w"),
+      if (!is.null(offset)) paste0(cast_dbl(offset), " AS __off"),
+      if (!is.null(cluster_var)) paste0(cluster_var, " AS __cl")
+    )
+    sql = paste0("SELECT ", paste(sel, collapse = ", "), " ", from_statement)
+    df = dbGetQuery(conn, sql)
+    n_total = as.numeric(nrow(df))
+    if (n_total < 1) {
+      stop("[dbglm] No observations in estimation sample.", call. = FALSE)
+    }
+    x_list = list()
+    d_idx = 0L
+    for (sp in term_specs) {
+      if (identical(sp[["type"]], "sparse_factor")) {
+        cat_col_name = if (sp[["cat"]] %in% fe) {
+          fe_cols[match(sp[["cat"]], fe)]
+        } else {
+          cat_aliases[match(sp[["cat"]], extra_cats)]
+        }
+        val_vec = if (!is.null(sp[["val"]])) df[[num_aliases[match(sp[["val"]], compact_num_vars)]]] else NULL
+        x_list[[length(x_list) + 1L]] = list(
+          val = val_vec,
+          cat = df[[cat_col_name]],
+          levels = sp[["levels"]]
+        )
+      } else {
+        for (j in seq_along(sp[["sql"]])) {
+          d_idx = d_idx + 1L
+          x_list[[length(x_list) + 1L]] = df[[dense_aliases[d_idx]]]
+        }
+      }
+    }
+  } else {
+    x_cols = if (length(xvar_names)) paste0("__x", seq_along(xvar_names)) else character(0)
+    sel = c(
+      paste0(cast_dbl(yvar), " AS __y"),
+      if (length(x_cols)) sprintf("%s AS %s", vapply(xvars_sql, cast_dbl, character(1)), x_cols),
+      if (length(fe_cols)) sprintf("%s AS %s", fe, fe_cols),
+      if (!is.null(weights)) paste0(cast_dbl(weights), " AS __w"),
+      if (!is.null(offset)) paste0(cast_dbl(offset), " AS __off"),
+      if (!is.null(cluster_var)) paste0(cluster_var, " AS __cl")
+    )
+    sql = paste0("SELECT ", paste(sel, collapse = ", "), " ", from_statement)
+    if (isTRUE(inputs[["sql_only"]])) {
+      return(sql)
+    }
+    df = dbGetQuery(conn, sql)
+    if (isTRUE(inputs[["data_only"]])) {
+      return(df)
+    }
+    n_total = as.numeric(nrow(df))
+    if (n_total < 1) {
+      stop("[dbglm] No observations in estimation sample.", call. = FALSE)
+    }
+    x_list = if (length(x_cols)) unname(as.list(df[x_cols])) else list()
   }
-  df = dbGetQuery(conn, sql)
-  if (isTRUE(inputs[["data_only"]])) {
-    return(df)
-  }
-  n_total = as.numeric(nrow(df))
-  if (n_total < 1) {
-    stop("[dbglm] No observations in estimation sample.", call. = FALSE)
-  }
-
-  x_list = if (length(x_cols)) unname(as.list(df[x_cols])) else list()
   all_x_names = xvar_names
   if (intercept && length(fe) == 0L) {
     x_list = c(list(rep(1.0, nrow(df))), x_list)

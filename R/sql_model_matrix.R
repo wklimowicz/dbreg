@@ -74,7 +74,7 @@ sql_model_matrix = function(
     return(list(
       select_exprs = character(), col_names = character(), aliases = character(),
       factor_levels = list(), level_aliases = data.frame(alias = character(), var = character(), level = character()),
-      i_columns = empty_i_columns()
+      i_columns = empty_i_columns(), term_specs = list()
     ))
   }
   env = environment(formula)
@@ -115,18 +115,59 @@ sql_model_matrix = function(
     term_labels[is_factor_main][1]
   }
   i_columns = empty_i_columns()
+  term_specs = list()
+  all_terms_eff = unique(c(term_labels, fe_vars))
   for (k in seq_along(term_labels)) {
     term = term_labels[k]
+    keep_all = identical(term, full_factor)
     if (!is.null(i_specs[[k]])) {
-      expanded = expand_i_term(i_specs[[k]], col_info, k, keep_all_levels = identical(term, full_factor))
+      expanded = expand_i_term(i_specs[[k]], col_info, k, keep_all_levels = keep_all)
       i_columns = rbind(i_columns, expanded[["columns"]])
+      f_var = i_specs[[k]][["f"]]
+      v_var = i_specs[[k]][["var"]]
+      f_cls = col_info[["classes"]][[f_var]]
+      if (f_cls %in% c("character", "factor", "logical", "integer")) {
+        term_specs[[length(term_specs) + 1L]] = list(
+          type = "sparse_factor",
+          cat = f_var,
+          val = v_var,
+          levels = as.character(expanded[["columns"]][["level"]])
+        )
+      } else {
+        term_specs[[length(term_specs) + 1L]] = list(type = "dense", sql = expanded[["sql"]])
+      }
     } else {
       expanded = expand_term(
         term, col_info, expand, sep,
-        all_terms = unique(c(term_labels, fe_vars)),
+        all_terms = all_terms_eff,
         fe_vars = fe_vars,
-        keep_all_levels = identical(term, full_factor)
+        keep_all_levels = keep_all
       )
+      vars = strsplit(term, ":", fixed = TRUE)[[1L]]
+      spec_k = NULL
+      if (expand == "all" && length(vars) == 1L && identical(col_info[["types"]][[vars]], "factor")) {
+        lvls = col_info[["levels"]][[vars]]
+        if (length(lvls) >= 2L && col_info[["classes"]][[vars]] %in% c("character", "factor", "logical", "integer")) {
+          if (!keep_all) lvls = lvls[-1L]
+          spec_k = list(type = "sparse_factor", cat = vars, val = NULL, levels = as.character(lvls))
+        }
+      } else if (length(vars) == 2L) {
+        is_fac = vapply(vars, function(v) identical(col_info[["types"]][[v]], "factor"), logical(1))
+        if (sum(is_fac) == 1L) {
+          f_var = vars[is_fac]
+          x_var = vars[!is_fac]
+          lvls = col_info[["levels"]][[f_var]]
+          if (length(lvls) >= 2L && col_info[["classes"]][[f_var]] %in% c("character", "factor", "logical", "integer")) {
+            drop_ref = x_var %in% all_terms_eff
+            if (drop_ref) lvls = lvls[-1L]
+            spec_k = list(type = "sparse_factor", cat = f_var, val = x_var, levels = as.character(lvls))
+          }
+        }
+      }
+      if (is.null(spec_k)) {
+        spec_k = list(type = "dense", sql = expanded[["sql"]])
+      }
+      term_specs[[length(term_specs) + 1L]] = spec_k
     }
     result[["select_exprs"]] = c(result[["select_exprs"]], expanded[["sql"]])
     result[["col_names"]] = c(result[["col_names"]], expanded[["name"]])
@@ -136,6 +177,7 @@ sql_model_matrix = function(
   result[["factor_levels"]] = col_info[["levels"]]
   result[["level_aliases"]] = level_aliases
   result[["i_columns"]] = i_columns
+  result[["term_specs"]] = term_specs
   result
 }
 

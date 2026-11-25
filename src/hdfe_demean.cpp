@@ -400,6 +400,7 @@ static bool schur_pcg_demean(
     std::copy(h[rest_k[r]].begin(), h[rest_k[r]].end(), d_orig_rest.begin() + rest_off[r]);
   }
 
+  PsdChol schur_chol;
   if (use_dense_csr) {
     std::vector<double> S_dense(G_rest * G_rest, 0.0);
     for (size_t r = 0; r < R; ++r) {
@@ -472,31 +473,35 @@ static bool schur_pcg_demean(
       }
     }
 
-    std::vector<uint8_t> is_null(G_rest, 0);
-    for (size_t u = 0; u < G_rest; ++u) {
-      double d_uu = S_dense[u * G_rest + u];
-      if (d_uu <= 1e-12 * std::max(d_orig_rest[u], 1e-300)) {
-        is_null[u] = 1;
-        inv_d_rest[u] = 0.0;
-      } else {
-        inv_d_rest[u] = 1.0 / d_uu;
-      }
-    }
-    S_p.assign(G_rest + 1, 0);
-    for (size_t u = 0; u < G_rest; ++u) {
-      if (!is_null[u]) {
-        const double* row_u = S_dense.data() + u * G_rest;
-        double su = std::sqrt(std::max(d_orig_rest[u], 1e-300));
-        for (size_t v = 0; v < G_rest; ++v) {
-          if (is_null[v]) continue;
-          double thresh = 1e-15 * su * std::sqrt(std::max(d_orig_rest[v], 1e-300));
-          if (std::abs(row_u[v]) > thresh) {
-            S_j.push_back(static_cast<int32_t>(v));
-            S_x.push_back(row_u[v]);
-          }
+    if (G_rest <= 512) {
+      schur_chol.factor(static_cast<int>(G_rest), S_dense.data(), 1e-12);
+    } else {
+      std::vector<uint8_t> is_null(G_rest, 0);
+      for (size_t u = 0; u < G_rest; ++u) {
+        double d_uu = S_dense[u * G_rest + u];
+        if (d_uu <= 1e-12 * std::max(d_orig_rest[u], 1e-300)) {
+          is_null[u] = 1;
+          inv_d_rest[u] = 0.0;
+        } else {
+          inv_d_rest[u] = 1.0 / d_uu;
         }
       }
-      S_p[u + 1] = static_cast<int32_t>(S_j.size());
+      S_p.assign(G_rest + 1, 0);
+      for (size_t u = 0; u < G_rest; ++u) {
+        if (!is_null[u]) {
+          const double* row_u = S_dense.data() + u * G_rest;
+          double su = std::sqrt(std::max(d_orig_rest[u], 1e-300));
+          for (size_t v = 0; v < G_rest; ++v) {
+            if (is_null[v]) continue;
+            double thresh = 1e-15 * su * std::sqrt(std::max(d_orig_rest[v], 1e-300));
+            if (std::abs(row_u[v]) > thresh) {
+              S_j.push_back(static_cast<int32_t>(v));
+              S_x.push_back(row_u[v]);
+            }
+          }
+        }
+        S_p[u + 1] = static_cast<int32_t>(S_j.size());
+      }
     }
   } else if (use_sparse_upper_csr) {
     auto compact_row = [](std::vector<std::pair<int32_t, double>>& row) {
@@ -619,6 +624,8 @@ static bool schur_pcg_demean(
     }
   }
 
+  bool use_direct_chol = use_dense_csr && G_rest <= 512;
+
   double target_sq = tol * tol;
   int max_it_used = 0;
   int all_converged = 1;
@@ -661,118 +668,124 @@ static bool schur_pcg_demean(
     }
 
     std::vector<double> u_rest(G_rest, 0.0);
-    std::vector<double> z_vec(G_rest, 0.0);
-    std::vector<double> p_vec(G_rest, 0.0);
-    std::vector<double> Ap_vec(G_rest, 0.0);
-    std::vector<double> row_sum((!use_dense_csr && !use_sparse_upper_csr && R > 1) ? n : 0, 0.0);
-
-    double rz_old = 0.0, s_n = 0.0;
-    for (size_t g = 0; g < G_rest; ++g) {
-      double rv = (inv_d_rest[g] > 0.0) ? r_vec[g] : 0.0;
-      r_vec[g] = rv;
-      double zv = rv * inv_d_rest[g];
-      z_vec[g] = zv;
-      p_vec[g] = zv;
-      rz_old += rv * zv;
-      s_n += rv * zv;
-    }
-    double rhs_norm_sq = std::max(s_n, 1e-30);
     bool col_conv = false;
+    if (use_direct_chol) {
+      schur_chol.solve(r_vec.data(), u_rest.data());
+      col_conv = true;
+      if (1 > max_it_used) max_it_used = 1;
+    } else {
+      std::vector<double> z_vec(G_rest, 0.0);
+      std::vector<double> p_vec(G_rest, 0.0);
+      std::vector<double> Ap_vec(G_rest, 0.0);
+      std::vector<double> row_sum((!use_dense_csr && !use_sparse_upper_csr && R > 1) ? n : 0, 0.0);
 
-    for (int it = 1; it <= max_iter; ++it) {
-      if (rz_old <= target_sq * rhs_norm_sq) {
-        col_conv = true;
-        break;
-      }
-      if (it > max_it_used) max_it_used = it;
-
-      std::fill(Ap_vec.begin(), Ap_vec.end(), 0.0);
-
-      if (use_dense_csr) {
-        for (size_t u = 0; u < G_rest; ++u) {
-          double s = 0.0;
-          for (int32_t idx = S_p[u]; idx < S_p[u + 1]; ++idx) {
-            s += S_x[idx] * p_vec[S_j[idx]];
-          }
-          Ap_vec[u] = s;
-        }
-      } else if (use_sparse_upper_csr) {
-        for (size_t u = 0; u < G_rest; ++u) {
-          double pu = p_vec[u];
-          double su = 0.0;
-          for (int32_t idx = S_p[u]; idx < S_p[u + 1]; ++idx) {
-            int32_t v = S_j[idx];
-            double val = S_x[idx];
-            su += val * p_vec[v];
-            if (v != static_cast<int32_t>(u)) Ap_vec[v] += val * pu;
-          }
-          Ap_vec[u] += su;
-        }
-      } else if (R == 1) {
-        std::fill(v_big.begin(), v_big.end(), 0.0);
-        const int32_t* c0 = codes[rest_k[0]].data();
-        if (w) {
-          for (size_t i = 0; i < n; ++i) v_big[c_big[i]] += w[i] * p_vec[c0[i]];
-        } else {
-          for (size_t i = 0; i < n; ++i) v_big[c_big[i]] += p_vec[c0[i]];
-        }
-        for (size_t g = 0; g < G_big; ++g) v_big[g] *= ih_big[g];
-        const double* hr = h[rest_k[0]].data();
-        for (size_t g = 0; g < G_rest; ++g) Ap_vec[g] = hr[g] * p_vec[g];
-        if (w) {
-          for (size_t i = 0; i < n; ++i) Ap_vec[c0[i]] -= w[i] * v_big[c_big[i]];
-        } else {
-          for (size_t i = 0; i < n; ++i) Ap_vec[c0[i]] -= v_big[c_big[i]];
-        }
-      } else {
-        std::fill(v_big.begin(), v_big.end(), 0.0);
-        std::fill(row_sum.begin(), row_sum.end(), 0.0);
-        for (size_t r = 0; r < R; ++r) {
-          const int32_t* cr = codes[rest_k[r]].data();
-          const double* pr = p_vec.data() + rest_off[r];
-          for (size_t i = 0; i < n; ++i) row_sum[i] += pr[cr[i]];
-        }
-        if (w) {
-          for (size_t i = 0; i < n; ++i) v_big[c_big[i]] += w[i] * row_sum[i];
-        } else {
-          for (size_t i = 0; i < n; ++i) v_big[c_big[i]] += row_sum[i];
-        }
-        for (size_t g = 0; g < G_big; ++g) v_big[g] *= ih_big[g];
-        if (w) {
-          for (size_t i = 0; i < n; ++i) row_sum[i] = w[i] * (row_sum[i] - v_big[c_big[i]]);
-        } else {
-          for (size_t i = 0; i < n; ++i) row_sum[i] -= v_big[c_big[i]];
-        }
-        for (size_t r = 0; r < R; ++r) {
-          const int32_t* cr = codes[rest_k[r]].data();
-          double* apr = Ap_vec.data() + rest_off[r];
-          for (size_t i = 0; i < n; ++i) apr[cr[i]] += row_sum[i];
-        }
-      }
-
-      double pAp = 0.0;
-      for (size_t g = 0; g < G_rest; ++g) pAp += p_vec[g] * Ap_vec[g];
-      if (pAp <= 0.0) {
-        col_conv = true;
-        break;
-      }
-      double alpha = rz_old / pAp;
-      double rz_new = 0.0;
+      double rz_old = 0.0, s_n = 0.0;
       for (size_t g = 0; g < G_rest; ++g) {
-        u_rest[g] += alpha * p_vec[g];
-        r_vec[g] -= alpha * Ap_vec[g];
-        double zv = r_vec[g] * inv_d_rest[g];
+        double rv = (inv_d_rest[g] > 0.0) ? r_vec[g] : 0.0;
+        r_vec[g] = rv;
+        double zv = rv * inv_d_rest[g];
         z_vec[g] = zv;
-        rz_new += r_vec[g] * zv;
+        p_vec[g] = zv;
+        rz_old += rv * zv;
+        s_n += rv * zv;
       }
-      double beta_cg = rz_new / rz_old;
-      for (size_t g = 0; g < G_rest; ++g) {
-        p_vec[g] = z_vec[g] + beta_cg * p_vec[g];
-      }
-      rz_old = rz_new;
-      if (rz_old <= target_sq * rhs_norm_sq) {
-        col_conv = true;
-        break;
+      double rhs_norm_sq = std::max(s_n, 1e-30);
+
+      for (int it = 1; it <= max_iter; ++it) {
+        if (rz_old <= target_sq * rhs_norm_sq) {
+          col_conv = true;
+          break;
+        }
+        if (it > max_it_used) max_it_used = it;
+
+        std::fill(Ap_vec.begin(), Ap_vec.end(), 0.0);
+
+        if (use_dense_csr) {
+          for (size_t u = 0; u < G_rest; ++u) {
+            double s = 0.0;
+            for (int32_t idx = S_p[u]; idx < S_p[u + 1]; ++idx) {
+              s += S_x[idx] * p_vec[S_j[idx]];
+            }
+            Ap_vec[u] = s;
+          }
+        } else if (use_sparse_upper_csr) {
+          for (size_t u = 0; u < G_rest; ++u) {
+            double pu = p_vec[u];
+            double su = 0.0;
+            for (int32_t idx = S_p[u]; idx < S_p[u + 1]; ++idx) {
+              int32_t v = S_j[idx];
+              double val = S_x[idx];
+              su += val * p_vec[v];
+              if (v != static_cast<int32_t>(u)) Ap_vec[v] += val * pu;
+            }
+            Ap_vec[u] += su;
+          }
+        } else if (R == 1) {
+          std::fill(v_big.begin(), v_big.end(), 0.0);
+          const int32_t* c0 = codes[rest_k[0]].data();
+          if (w) {
+            for (size_t i = 0; i < n; ++i) v_big[c_big[i]] += w[i] * p_vec[c0[i]];
+          } else {
+            for (size_t i = 0; i < n; ++i) v_big[c_big[i]] += p_vec[c0[i]];
+          }
+          for (size_t g = 0; g < G_big; ++g) v_big[g] *= ih_big[g];
+          const double* hr = h[rest_k[0]].data();
+          for (size_t g = 0; g < G_rest; ++g) Ap_vec[g] = hr[g] * p_vec[g];
+          if (w) {
+            for (size_t i = 0; i < n; ++i) Ap_vec[c0[i]] -= w[i] * v_big[c_big[i]];
+          } else {
+            for (size_t i = 0; i < n; ++i) Ap_vec[c0[i]] -= v_big[c_big[i]];
+          }
+        } else {
+          std::fill(v_big.begin(), v_big.end(), 0.0);
+          std::fill(row_sum.begin(), row_sum.end(), 0.0);
+          for (size_t r = 0; r < R; ++r) {
+            const int32_t* cr = codes[rest_k[r]].data();
+            const double* pr = p_vec.data() + rest_off[r];
+            for (size_t i = 0; i < n; ++i) row_sum[i] += pr[cr[i]];
+          }
+          if (w) {
+            for (size_t i = 0; i < n; ++i) v_big[c_big[i]] += w[i] * row_sum[i];
+          } else {
+            for (size_t i = 0; i < n; ++i) v_big[c_big[i]] += row_sum[i];
+          }
+          for (size_t g = 0; g < G_big; ++g) v_big[g] *= ih_big[g];
+          if (w) {
+            for (size_t i = 0; i < n; ++i) row_sum[i] = w[i] * (row_sum[i] - v_big[c_big[i]]);
+          } else {
+            for (size_t i = 0; i < n; ++i) row_sum[i] -= v_big[c_big[i]];
+          }
+          for (size_t r = 0; r < R; ++r) {
+            const int32_t* cr = codes[rest_k[r]].data();
+            double* apr = Ap_vec.data() + rest_off[r];
+            for (size_t i = 0; i < n; ++i) apr[cr[i]] += row_sum[i];
+          }
+        }
+
+        double pAp = 0.0;
+        for (size_t g = 0; g < G_rest; ++g) pAp += p_vec[g] * Ap_vec[g];
+        if (pAp <= 0.0) {
+          col_conv = true;
+          break;
+        }
+        double alpha = rz_old / pAp;
+        double rz_new = 0.0;
+        for (size_t g = 0; g < G_rest; ++g) {
+          u_rest[g] += alpha * p_vec[g];
+          r_vec[g] -= alpha * Ap_vec[g];
+          double zv = r_vec[g] * inv_d_rest[g];
+          z_vec[g] = zv;
+          rz_new += r_vec[g] * zv;
+        }
+        double beta_cg = rz_new / rz_old;
+        for (size_t g = 0; g < G_rest; ++g) {
+          p_vec[g] = z_vec[g] + beta_cg * p_vec[g];
+        }
+        rz_old = rz_new;
+        if (rz_old <= target_sq * rhs_norm_sq) {
+          col_conv = true;
+          break;
+        }
       }
     }
 
@@ -843,13 +856,6 @@ static bool irons_tuck_map_demean(
 #endif
   for (size_t m = 0; m < M; ++m) {
     double* ym = Y + m * n;
-    double col_scale = 0.0;
-    for (size_t i = 0; i < n; ++i) {
-      double ay = std::abs(ym[i]);
-      if (ay > col_scale) col_scale = ay;
-    }
-    if (col_scale == 0.0) continue;
-    double col_tol = tol * col_scale;
 
     std::vector<double> b_big(G_big, 0.0);
     std::vector<double> b_rest(G_rest, 0.0);
@@ -867,6 +873,22 @@ static bool irons_tuck_map_demean(
         for (size_t i = 0; i < n; ++i) br[cr[i]] += ym[i];
       }
     }
+    double alpha_scale = 0.0;
+    for (size_t g = 0; g < G_big; ++g) {
+      double v = std::abs(b_big[g] * ih_big[g]);
+      if (v > alpha_scale) alpha_scale = v;
+    }
+    for (size_t r = 0; r < R; ++r) {
+      size_t off = rest_off[r];
+      size_t Gr = static_cast<size_t>(sizes[rest_k[r]]);
+      const double* ihr = inv_h[rest_k[r]].data();
+      for (size_t g = 0; g < Gr; ++g) {
+        double v = std::abs(b_rest[off + g] * ihr[g]);
+        if (v > alpha_scale) alpha_scale = v;
+      }
+    }
+    if (alpha_scale == 0.0) continue;
+    double col_tol = tol * std::max(alpha_scale, 1.0);
 
     std::vector<double> a_big(G_big, 0.0);
     std::vector<double> a0(G_rest, 0.0);
@@ -1068,6 +1090,20 @@ bool demean_matrix_inplace(
     iters = 1;
     return true;
   }
+  size_t big_k = 0;
+  for (size_t k = 1; k < K; ++k) {
+    if (sizes[k] > sizes[big_k]) big_k = k;
+  }
+  size_t G_rest = 0;
+  for (size_t k = 0; k < K; ++k) {
+    if (k != big_k) G_rest += static_cast<size_t>(sizes[k]);
+  }
+  // When G_rest is small, direct Schur-Cholesky solves all M columns to machine
+  // precision in 2 scans/col instead of 10-100+ MAP sweeps.
+  if (G_rest <= 512) {
+    return schur_pcg_demean(n, M, K, Y, w_ptr, codes, sizes, h, inv_h,
+                            tol, max_iter, threads, iters);
+  }
   int map_iters = 0;
   if (irons_tuck_map_demean(n, M, K, Y, w_ptr, codes, sizes, inv_h,
                             tol, std::min(25, std::max(1, max_iter / 2)), threads, map_iters)) {
@@ -1079,6 +1115,55 @@ bool demean_matrix_inplace(
                                tol, max_iter, threads, pcg_iters);
   iters = map_iters + pcg_iters;
   return conv;
+}
+
+void PsdChol::factor(int n_dim, const double* A, double tol) {
+  N = n_dim;
+  kept.clear();
+  std::vector<double> d_orig(static_cast<size_t>(N), 0.0);
+  for (int i = 0; i < N; ++i) d_orig[i] = A[i + i * N];
+  std::vector<double> L_full(static_cast<size_t>(N) * static_cast<size_t>(N), 0.0);
+  int r = 0;
+  for (int k = 0; k < N; ++k) {
+    double diag_k = A[k + k * N];
+    for (int j = 0; j < r; ++j) {
+      double lkj = L_full[k + j * N];
+      diag_k -= lkj * lkj;
+    }
+    double scale = (d_orig[k] > 0.0) ? (diag_k / d_orig[k]) : 0.0;
+    if (!(scale > tol && diag_k > 0.0)) continue;
+    double lkk = std::sqrt(diag_k);
+    L_full[k + r * N] = lkk;
+    for (int i = k + 1; i < N; ++i) {
+      double s = A[i + k * N];
+      for (int j = 0; j < r; ++j) s -= L_full[i + j * N] * L_full[k + j * N];
+      L_full[i + r * N] = s / lkk;
+    }
+    kept.push_back(k);
+    r++;
+  }
+  rank = r;
+  L.assign(static_cast<size_t>(rank) * static_cast<size_t>(rank), 0.0);
+  for (int j = 0; j < rank; ++j) {
+    for (int i = j; i < rank; ++i) L[i + j * rank] = L_full[kept[i] + j * N];
+  }
+}
+
+void PsdChol::solve(const double* rhs, double* x_out) const {
+  std::fill_n(x_out, N, 0.0);
+  if (rank == 0) return;
+  std::vector<double> z(static_cast<size_t>(rank), 0.0);
+  for (int i = 0; i < rank; ++i) {
+    double s = rhs[kept[i]];
+    for (int j = 0; j < i; ++j) s -= L[i + j * rank] * z[j];
+    z[i] = s / L[i + i * rank];
+  }
+  for (int i = rank - 1; i >= 0; --i) {
+    double s = z[i];
+    for (int j = i + 1; j < rank; ++j) s -= L[j + i * rank] * z[j];
+    z[i] = s / L[i + i * rank];
+  }
+  for (int i = 0; i < rank; ++i) x_out[kept[i]] = z[i];
 }
 
 bool solve_small_sym(

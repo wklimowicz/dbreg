@@ -230,6 +230,38 @@ expect_true("my.grp" %in% names(fit_ns$factor_levels))
 pred_ns <- predict(fit_ns, newdata = data.frame("my.grp" = "A", check.names = FALSE), type = "response")
 expect_true(is.numeric(pred_ns) && length(pred_ns) == 1L && is.finite(pred_ns))
 
+# 16. Sparse continuous:factor interactions + multi-way FE + clustered cloglog (GH #1)
+set.seed(16)
+n16 <- 6000L
+S16 <- factor(sprintf("s%02d", sample.int(8L, n16, replace = TRUE)))
+T16 <- factor(sample.int(4L, n16, replace = TRUE))
+cl16 <- sample.int(30L, n16, replace = TRUE)
+G16 <- factor(paste0(cl16, "_", sample.int(3L, n16, replace = TRUE)))
+A16 <- factor(sample.int(3L, n16, replace = TRUE))
+B16 <- factor(sample(0:1, n16, replace = TRUE))
+X1_16 <- rnorm(n16)
+X2_16 <- rnorm(n16)
+eta16 <- -2.2 + 0.3 * X1_16 - 0.2 * X2_16 + 0.3 * sin(as.integer(G16)) + 0.2 * cos(as.integer(S16))
+df16 <- data.frame(
+  Y = rbinom(n16, 1, 1 - exp(-exp(eta16))),
+  X1 = X1_16, X2 = X2_16, S = S16, T = T16, G = G16, A = A16, B = B16, cl = cl16
+)
+fx16 <- suppressMessages(feglm(
+  Y ~ X1:S + X2:S | T + G + S + A + B, data = df16,
+  family = binomial("cloglog"), vcov = ~cl, glm.tol = 1e-9,
+  ssc = ssc(K.adj = FALSE, K.fixef = "full")
+))
+db16 <- dbglm(
+  Y ~ X1:S + X2:S | T + G + S + A + B, data = df16,
+  family = binomial("cloglog"), vcov = ~cl, fixef_rm = "perfect_fit",
+  tol = 1e-9, ssc = list(K.adj = FALSE, K.fixef = "full")
+)
+expect_true(db16$converged)
+expect_equal(nobs(db16), fx16$nobs)
+expect_equal(db16$deviance, fx16$deviance, tolerance = 1e-5)
+expect_equal(as.numeric(coef(db16)), as.numeric(coef(fx16)), tolerance = 1e-5)
+expect_equal(as.numeric(sqrt(diag(vcov(db16)))), as.numeric(sqrt(diag(vcov(fx16)))), tolerance = 1e-4)
+
 options(old_opt)
 
 

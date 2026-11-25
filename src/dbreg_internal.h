@@ -136,6 +136,16 @@ bool solve_small_sym(
     std::vector<int>& kept_out,
     double tol = 1e-10);
 
+struct PsdChol {
+  int N = 0;
+  int rank = 0;
+  std::vector<int> kept;
+  std::vector<double> L;  // rank x rank lower-triangular, column-major
+
+  void factor(int n_dim, const double* A_col_or_row_sym, double tol = 1e-12);
+  void solve(const double* rhs, double* x_out) const;
+};
+
 void compute_sandwich_meat(
     size_t n,
     size_t rank,

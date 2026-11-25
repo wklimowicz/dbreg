@@ -41,6 +41,7 @@ DBI::dbExecute(con, paste(
 ))
 dat_decimal = DBI::dbGetQuery(con, "SELECT * FROM decimal_fixture")
 old = options(
+  dbreg.demean_solver = "sql_ap",
   dbreg.ap_method = NULL, dbreg.ap_batch_size = NULL,
   dbreg.ap_tol = 1e-11, dbreg.ap_max_iter = 1000L
 )

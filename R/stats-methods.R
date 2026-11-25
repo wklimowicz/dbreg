@@ -1,3 +1,13 @@
+#' Summary method for dbreg objects
+#'
+#' @param object A `dbreg` object.
+#' @param ... Additional arguments (currently unused).
+#' @return The `dbreg` object (for consistent printing of the regression table).
+#' @export
+summary.dbreg = function(object, ...) {
+  object
+}
+
 #' Number of observations used in a dbreg fit
 #'
 #' @param object A `dbreg` or `dbivreg` object.

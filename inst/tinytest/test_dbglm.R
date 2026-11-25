@@ -1,6 +1,12 @@
 library(tinytest)
 library(dbreg)
+if (!requireNamespace("fixest", quietly = TRUE)) {
+  exit_file("fixest not installed")
+}
 library(fixest)
+fixest::setFixest_nthreads(1L)
+old_opt = options(dbreg.threads = 2L)
+on.exit(options(old_opt), add = TRUE)
 
 set.seed(42)
 
@@ -45,9 +51,9 @@ df_cont <- data.frame(
 df_cont$y <- rpois(1000, exp(0.5 + 0.3 * df_cont$x1 - 0.4 * df_cont$x2 + 0.3 * sin(df_cont$unit_id) + 0.2 * cos(df_cont$period_id)))
 
 for (v in list("iid", "hc1", ~unit_id)) {
-  fx_v <- if (identical(v, "hc1")) "hetero" else v
-  fx_m <- fepois(y ~ x1 + x2 | unit_id + period_id, data = df_cont, vcov = fx_v, fixef.rm = "none")
-  db_m <- dbglm(y ~ x1 + x2 | unit_id + period_id, data = df_cont, family = "poisson", vcov = v, fixef_rm = "none")
+  fx_v = if (identical(v, "hc1")) "hetero" else v
+  fx_m = fepois(y ~ x1 + x2 | unit_id + period_id, data = df_cont, vcov = fx_v, fixef.rm = "none")
+  db_m = dbglm(y ~ x1 + x2 | unit_id + period_id, data = df_cont, family = "poisson", vcov = v, ssc = "nested", fixef_rm = "none")
   expect_equal(as.numeric(coef(db_m)), as.numeric(coef(fx_m)), tolerance = 1e-6)
   expect_equal(as.numeric(sqrt(diag(vcov(db_m)))), as.numeric(se(fx_m)), tolerance = 1e-4)
 }
@@ -170,8 +176,8 @@ for (lnk in c("logit", "probit", "cloglog")) {
   db_hc1 <- dbglm(y ~ x1 + x2 | unit_id + period_id, data = df_bin_fe, family = fam, vcov = "hc1", fixef_rm = "none")
   expect_equal(as.numeric(sqrt(diag(vcov(db_hc1)))), as.numeric(se(fx_hc1)), tolerance = 1e-4)
 
-  fx_cl <- feglm(y ~ x1 + x2 | unit_id + period_id, data = df_bin_fe, family = fam, vcov = ~unit_id, fixef.rm = "none", glm.tol = 1e-10)
-  db_cl <- dbglm(y ~ x1 + x2 | unit_id + period_id, data = df_bin_fe, family = fam, vcov = ~unit_id, fixef_rm = "none")
+  fx_cl = feglm(y ~ x1 + x2 | unit_id + period_id, data = df_bin_fe, family = fam, vcov = ~unit_id, fixef.rm = "none", glm.tol = 1e-10)
+  db_cl = dbglm(y ~ x1 + x2 | unit_id + period_id, data = df_bin_fe, family = fam, vcov = ~unit_id, ssc = "nested", fixef_rm = "none")
   expect_equal(as.numeric(sqrt(diag(vcov(db_cl)))), as.numeric(se(fx_cl)), tolerance = 1e-4)
 }
 

@@ -11,7 +11,7 @@ dbreg(
   data = NULL,
   path = NULL,
   weights = NULL,
-  vcov = c("iid", "hc1"),
+  vcov = c("iid", "hc1", "hetero"),
   strategy = c("auto", "compress", "moments", "demean", "within", "mundlak"),
   compress_ratio = NULL,
   compress_nmax = 1e+06,

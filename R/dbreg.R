@@ -326,7 +326,7 @@ dbreg = function(
   data = NULL,
   path = NULL,
   weights = NULL,
-  vcov = c("iid", "hc1"),
+  vcov = c("iid", "hc1", "hetero"),
   strategy = c("auto", "compress", "moments", "demean", "within", "mundlak"),
   compress_ratio = NULL,
   compress_nmax = 1e6,
@@ -341,7 +341,8 @@ dbreg = function(
 
   verbose = isTRUE(verbose)
   ssc = match.arg(ssc)
-  vcov_parsed = parse_vcov_args(vcov, cluster)
+  weights = parse_single_col_arg(weights, "weights")
+  vcov_parsed = parse_vcov_args(vcov, cluster, valid_types = c("iid", "hc1", "hetero"))
   vcov_type_req = vcov_parsed[["vcov_type"]]
   cluster_var = vcov_parsed[["cluster_var"]]
   strategy = match.arg(strategy)
@@ -948,16 +949,15 @@ choose_strategy = function(inputs) {
     }
     backend = detect_backend(conn)[["name"]]
 
-    # Fast 4096-row prefix probe for large tables:
-    # avoids full-table COUNT(*) + SELECT DISTINCT scans on both highly compressible
-    # tables (pooled-ols, repeated-cells, TPC-H) and non-compressible tables (nyc-taxi).
+    # Fast 4096-row prefix probe for large tables: avoids full-table COUNT(*) +
+    # SELECT DISTINCT scans on clearly compressible or non-compressible tables.
     sample_df = inputs[["sample_df"]]
     if (!is.null(sample_df) && nrow(sample_df) >= 256L) {
       cols_expr = paste(key_cols, collapse = ", ")
       prefix_inner = sql_limit(glue("SELECT {cols_expr} {from_statement}"), 4096L, backend)
       prefix_sql = glue(
-        "SELECT CAST(COUNT(*) AS BIGINT) AS n_pre, ",
-        "(SELECT CAST(COUNT(*) AS BIGINT) FROM (SELECT DISTINCT {cols_expr} FROM ({prefix_inner}) p1) d1) AS g_pre ",
+        "SELECT {sql_count(conn, 'n_pre')}, ",
+        "(SELECT {sql_count(conn, 'g')} FROM (SELECT DISTINCT {cols_expr} FROM ({prefix_inner}) p1) d1) AS g_pre ",
         "FROM ({prefix_inner}) p0"
       )
       pre = tryCatch(dbGetQuery(conn, prefix_sql), error = function(e) NULL)
@@ -981,9 +981,9 @@ choose_strategy = function(inputs) {
       }
     }
 
-    # Total rows (safe: COUNT(*) is supported pretty much everywhere)
+    # Total rows (safe: COUNT(*) / COUNT_BIG(*) via sql_count())
     total_sql = glue(
-      "SELECT CAST(COUNT(*) AS BIGINT) AS n FROM (SELECT * {from_statement}) t"
+      "SELECT {sql_count(conn, 'n')} FROM (SELECT * {from_statement}) t"
     )
     total_n = as.numeric(dbGetQuery(conn, total_sql)[["n"]])
     inputs[["n_total_est"]] = total_n
@@ -997,7 +997,7 @@ choose_strategy = function(inputs) {
         inner = sql_limit(inner, as.integer(limit_cap) + 1L, backend)
       }
       sql = glue(
-        "SELECT CAST(COUNT(*) AS BIGINT) AS g FROM ({inner}) t"
+        "SELECT {sql_count(conn, 'g')} FROM ({inner}) t"
       )
       as.numeric(dbGetQuery(conn, sql)[["g"]])
     }
@@ -1085,12 +1085,7 @@ choose_strategy = function(inputs) {
       }
 
       if (length(fe) == 0) {
-        if (verbose) {
-          if (any_continuous) {
-            message("        - continuous variables detected")
-          }
-        }
-        if (any_continuous || (fail_compress_ratio || fail_compress_nmax)) {
+        if (fail_compress_ratio || fail_compress_nmax) {
           chosen_strategy = "moments"
         } else {
           chosen_strategy = "compress"

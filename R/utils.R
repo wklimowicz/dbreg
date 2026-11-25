@@ -623,22 +623,46 @@ check_simple_terms = function(term_labels, what = "regressors", allow_interactio
   invisible(TRUE)
 }
 
+#' Parse a single-column argument (character string or one-sided formula)
+#' @keywords internal
+parse_single_col_arg = function(x, arg_name = "weights") {
+  if (is.null(x)) return(NULL)
+  if (inherits(x, "formula")) {
+    rhs = formula(Formula::Formula(x), lhs = 0, rhs = 1)
+    tt = stats::terms(rhs)
+    tl = attr(tt, "term.labels")
+    if (length(tl) != 1L) {
+      stop("`", arg_name, "` formula must specify a single column name (e.g., ~col).", call. = FALSE)
+    }
+    check_simple_terms(tl, arg_name, allow_interactions = FALSE)
+    vars = all.vars(rhs)
+    if (length(vars) != 1L || is.na(vars) || !nzchar(vars)) {
+      stop("`", arg_name, "` formula must specify a single column name.", call. = FALSE)
+    }
+    return(vars)
+  }
+  if (!is.character(x) || length(x) != 1L || is.na(x) || !nzchar(x)) {
+    stop("`", arg_name, "` must be a single column name (character or one-sided formula) or NULL.", call. = FALSE)
+  }
+  x
+}
+
 #' Parse variance-covariance and clustering arguments
 #'
 #' Parses the vcov and cluster arguments to determine the variance-covariance
 #' type and extract any clustering variable.
 #'
-#' @param vcov Character string ("iid", "hc1") or formula for clustering (e.g., ~firm)
+#' @param vcov Character string ("iid", "hc1", "hetero") or formula for clustering (e.g., ~firm)
 #' @param cluster Optional separate cluster argument (formula or character)
 #' @param valid_types Character vector of valid vcov type strings. Default is
-#'   c("iid", "hc1"). Case-insensitive matching is used.
+#'   c("iid", "hc1", "hetero"). Case-insensitive matching is used.
 #'
 #' @return A list containing:
 #'   \item{vcov_type}{Character string: "iid", "hc1", or "cluster"}
 #'   \item{cluster_var}{Character name of cluster variable, or NULL if not clustered}
 #'
 #' @keywords internal
-parse_vcov_args = function(vcov, cluster = NULL, valid_types = c("iid", "hc1")) {
+parse_vcov_args = function(vcov, cluster = NULL, valid_types = c("iid", "hc1", "hetero")) {
   vcov_type = NULL
   cluster_var = NULL
 
@@ -656,6 +680,7 @@ parse_vcov_args = function(vcov, cluster = NULL, valid_types = c("iid", "hc1")) 
   } else if (is.character(vcov)) {
     vcov_type = tolower(vcov[1])
     vcov_type = match.arg(vcov_type, valid_types)
+    if (identical(vcov_type, "hetero")) vcov_type = "hc1"
   } else if (!is.null(vcov)) {
     stop("vcov must be a character string or a formula for clustering")
   }
@@ -904,7 +929,30 @@ sql_sample = function(select_clause, table_name, where_clause, n, backend) {
 .dbreg_spark_temp_caps = new.env(parent = emptyenv())
 
 spark_conn_cap_key = function(conn) {
-  tryCatch(format(conn@ptr), error = function(e) paste(class(conn), collapse = ":"))
+  ptr_key = tryCatch(format(conn@ptr), error = function(e) NULL)
+  if (!is.null(ptr_key) && nzchar(ptr_key)) return(ptr_key)
+  info = tryCatch(dbGetInfo(conn), error = function(e) list())
+  paste(c(class(conn), info[["servername"]], info[["dbname"]]), collapse = ":")
+}
+
+#' Dialect-safe SQL clamp to [lo, hi]
+#' @keywords internal
+sql_clamp = function(expr, lo, hi, backend) {
+  if (backend %in% c("sqlite", "sqlserver")) {
+    sprintf("CASE WHEN (%1$s) < %2$s THEN %2$s WHEN (%1$s) > %3$s THEN %3$s ELSE (%1$s) END", expr, lo, hi)
+  } else {
+    sprintf("LEAST(GREATEST(%s, %s), %s)", expr, lo, hi)
+  }
+}
+
+#' Dialect-safe SQL GREATEST(expr, floor_val)
+#' @keywords internal
+sql_max2 = function(expr, floor_val, backend) {
+  if (backend %in% c("sqlite", "sqlserver")) {
+    sprintf("CASE WHEN (%1$s) > %2$s THEN (%1$s) ELSE %2$s END", expr, floor_val)
+  } else {
+    sprintf("GREATEST(%s, %s)", expr, floor_val)
+  }
 }
 
 #' Apply row limit to a SQL query (backend-specific)
@@ -971,20 +1019,22 @@ create_temp_table_as = function(conn, table_name, select_sql, backend) {
   } else if (backend == "spark") {
     # Databricks Serverless supports materialized TEMPORARY TABLE natively (and
     # does NOT support CACHE TABLE); Local Apache Spark 4.x requires TEMPORARY
-    # VIEW + CACHE TABLE. Cache the per-connection capability to avoid a
-    # guaranteed parse-error round-trip on every Local Spark call.
+    # VIEW + CACHE TABLE. Probe DDL capability once with a trivial SELECT 1 so
+    # runtime errors in `select_sql` never poison the session cache.
     cap_key = spark_conn_cap_key(conn)
     supports_temp_table = .dbreg_spark_temp_caps[[cap_key]]
-    if (!identical(supports_temp_table, FALSE)) {
-      ok = tryCatch({
-        dbExecute(conn, glue("CREATE OR REPLACE TEMPORARY TABLE {table_name} AS {select_sql}"))
+    if (is.null(supports_temp_table)) {
+      probe_tbl = paste0("dbreg_cap_probe_", sample.int(1e6, 1))
+      supports_temp_table = tryCatch({
+        dbExecute(conn, glue("CREATE OR REPLACE TEMPORARY TABLE {probe_tbl} AS SELECT 1 AS __x"))
+        tryCatch(dbExecute(conn, glue("DROP TEMPORARY TABLE IF EXISTS {probe_tbl}")), error = function(e) NULL)
         TRUE
       }, error = function(e) FALSE)
-      if (ok) {
-        .dbreg_spark_temp_caps[[cap_key]] = TRUE
-        return(invisible(TRUE))
-      }
-      .dbreg_spark_temp_caps[[cap_key]] = FALSE
+      .dbreg_spark_temp_caps[[cap_key]] = supports_temp_table
+    }
+    if (isTRUE(supports_temp_table)) {
+      dbExecute(conn, glue("CREATE OR REPLACE TEMPORARY TABLE {table_name} AS {select_sql}"))
+      return(invisible(TRUE))
     }
     dbExecute(conn, glue("CREATE OR REPLACE TEMPORARY VIEW {table_name} AS {select_sql}"))
     cached = tryCatch({

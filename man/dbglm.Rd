@@ -15,7 +15,7 @@ dbglm(
   offset = NULL,
   vcov = "iid",
   cluster = NULL,
-  ssc = c("nested", "full", "none"),
+  ssc = c("full", "nested", "none"),
   fixef_rm = c("none", "perfect_fit"),
   strategy = c("auto", "compress", "moments", "demean"),
   compress_ratio = NULL,
@@ -71,10 +71,8 @@ Ignored if either \code{table} or \code{data} is provided.
 family function, or character string (\code{"poisson"}, \code{"binomial"}, \code{"logit"},
 \code{"probit"}, \code{"cloglog"}, \code{"gaussian"}).}
 
-\item{weights}{Character string specifying the column name to use as weights,
-or NULL (default) for unweighted regression. Weights must be non-negative;
-rows with zero weight are dropped. Weighted regressions support \code{"iid"},
-\code{"hc1"}, and clustered SEs, and are compatible with all strategies.}
+\item{weights}{Optional character column name or one-sided formula (\code{~w})
+specifying non-negative observation weights.}
 
 \item{offset}{Optional character column name or one-sided formula (\code{~offset_col})
 specifying an offset with coefficient fixed to 1.}
@@ -88,8 +86,8 @@ cluster-robust standard errors (i.e., instead of \code{vcov = ~cluster_var}).
 Either a one-sided formula (e.g., \code{~firm}) or character string giving the
 variable name. Only single-variable clustering is currently supported.}
 
-\item{ssc}{Small-sample correction: \code{"nested"} (default), \code{"full"}, \code{"none"},
-or a \code{fixest::ssc()} list.}
+\item{ssc}{Small-sample correction: \code{"full"} (default, matching \code{\link[=dbreg]{dbreg()}}),
+\code{"nested"}, \code{"none"}, or a \code{fixest::ssc()} list.}
 
 \item{fixef_rm}{Fixed-effect separation policy: \code{"none"} (default) or
 \code{"perfect_fit"} (drops separated FE groups with zero outcome sum in Poisson
@@ -104,7 +102,7 @@ under \code{strategy = "auto"} (default \code{0.85} when \code{NULL}).}
 
 \item{compress_nmax}{Maximum number of compressed cells before falling back
 from \code{strategy = "compress"} (default \code{250000L}; capped at \code{300000L} on
-DuckDB and \code{50000L} on remote backends).}
+DuckDB and \code{50000L} on remote backends under \code{strategy = "auto"}).}
 
 \item{tol}{Outer IRLS convergence tolerance (default \code{1e-8}).}
 
@@ -132,8 +130,7 @@ console? Defaults to \code{FALSE}. This can be overridden for a single call
 by supplying \code{verbose = TRUE}, or set globally via
 \code{options(dbreg.verbose = TRUE)}.}
 
-\item{...}{Additional arguments. Currently ignored, except to handle
-superseded arguments for backwards compatibility.}
+\item{...}{Additional arguments (currently unused; unrecognized arguments error).}
 }
 \value{
 An object of class \code{c("dbglm", "dbreg")}.
@@ -143,4 +140,11 @@ Estimates Poisson (log-link / PPML), Binomial (logit, probit, or cloglog link),
 or Gaussian (identity-link) generalized linear models with optional
 high-dimensional fixed effects on a database connection (DuckDB, Apache Spark /
 Databricks, Postgres, etc.) or in-memory data frame.
+}
+\examples{
+# Poisson regression with fixed effects
+dbglm(breaks ~ tension | wool, data = warpbreaks, family = poisson())
+
+# Binomial logit with robust standard errors
+dbglm(am ~ mpg + wt, data = mtcars, family = binomial(), vcov = "hc1")
 }

@@ -4,15 +4,15 @@
 \alias{parse_vcov_args}
 \title{Parse variance-covariance and clustering arguments}
 \usage{
-parse_vcov_args(vcov, cluster = NULL, valid_types = c("iid", "hc1"))
+parse_vcov_args(vcov, cluster = NULL, valid_types = c("iid", "hc1", "hetero"))
 }
 \arguments{
-\item{vcov}{Character string ("iid", "hc1") or formula for clustering (e.g., ~firm)}
+\item{vcov}{Character string ("iid", "hc1", "hetero") or formula for clustering (e.g., ~firm)}
 
 \item{cluster}{Optional separate cluster argument (formula or character)}
 
 \item{valid_types}{Character vector of valid vcov type strings. Default is
-c("iid", "hc1"). Case-insensitive matching is used.}
+c("iid", "hc1", "hetero"). Case-insensitive matching is used.}
 }
 \value{
 A list containing:

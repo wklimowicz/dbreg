@@ -37,8 +37,8 @@ compute_vcov = function(
       stop("Meat matrix missing n_clusters attribute")
     }
     if (is.null(n_params)) n_params = ncol(XtX_inv)
-    # CR1 small-sample correction: (G/(G-1)) * ((N-1)/(N-K)), as in fixest
-    scale_cr1 = (n_clusters / (n_clusters - 1)) * ((nobs_orig - 1) / (nobs_orig - n_params))
+    # CR1 small-sample correction: (G/(G-1)) * ((N-1)/max(N-K, 1)), as in fixest
+    scale_cr1 = (n_clusters / (n_clusters - 1)) * ((nobs_orig - 1) / max(nobs_orig - n_params, 1))
     vcov_mat = scale_cr1 * (XtX_inv %*% meat %*% XtX_inv)
     attr(vcov_mat, "type") = "cluster"
     attr(vcov_mat, "n_clusters") = n_clusters
@@ -163,29 +163,32 @@ compute_score_meat = function(
         r, idx
       )
     }))
+    pairs = which(upper.tri(diag(length(idx)), diag = TRUE), arr.ind = TRUE)
+    meat_terms = unlist(lapply(seq_along(resid), function(r) {
+      sprintf(
+        "SUM(score_%1$d_%2$d * score_%1$d_%3$d) AS meat_%1$d_%2$d_%3$d",
+        r, pairs[, 1], pairs[, 2]
+      )
+    }))
     sql = paste0(
       cte_sql,
       ",\ncluster_scores AS (\n  SELECT ", cluster_var, ", ", paste(terms, collapse = ", "),
-      "\n  FROM ", cte_name, "\n  GROUP BY ", cluster_var, "\n)\nSELECT * FROM cluster_scores"
+      "\n  FROM ", cte_name, "\n  GROUP BY ", cluster_var, "\n)\n",
+      "SELECT ", sql_count(conn, "n_clusters"), ", ", paste(meat_terms, collapse = ", "),
+      " FROM cluster_scores"
     )
   }
   res = dbGetQuery(conn, sql)
 
   meats = lapply(seq_along(resid), function(r) {
-    if (vcov_type == "hc1") {
-      meat = matrix(0, length(idx), length(idx), dimnames = list(s_names, s_names))
-      for (k in seq_len(nrow(pairs))) {
-        i = pairs[k, 1]
-        j = pairs[k, 2]
-        meat[i, j] = meat[j, i] = as.numeric(res[[sprintf("meat_%d_%d_%d", r, i, j)]])
-      }
-    } else {
-      scores = res[, sprintf("score_%d_%d", r, idx), drop = FALSE]
-      scores[] = lapply(scores, as.numeric)
-      scores = as.matrix(scores)
-      meat = crossprod(scores)
-      dimnames(meat) = list(s_names, s_names)
-      attr(meat, "n_clusters") = nrow(res)
+    meat = matrix(0, length(idx), length(idx), dimnames = list(s_names, s_names))
+    for (k in seq_len(nrow(pairs))) {
+      i = pairs[k, 1]
+      j = pairs[k, 2]
+      meat[i, j] = meat[j, i] = as.numeric(res[[sprintf("meat_%d_%d_%d", r, i, j)]])
+    }
+    if (vcov_type == "cluster") {
+      attr(meat, "n_clusters") = as.numeric(res[["n_clusters"]])
     }
     meat
   })

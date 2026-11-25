@@ -5,6 +5,8 @@ S3method(confint,dbglm)
 S3method(confint,dbreg)
 S3method(glance,dbglm)
 S3method(glance,dbreg)
+S3method(gof,dbglm)
+S3method(gof,dbreg)
 S3method(logLik,dbglm)
 S3method(nobs,dbreg)
 S3method(plot,dbbinsreg)
@@ -15,6 +17,7 @@ S3method(print,dbglm)
 S3method(print,dbivreg)
 S3method(print,dbreg)
 S3method(summary,dbglm)
+S3method(summary,dbreg)
 S3method(tidy,dbreg)
 S3method(tinyplot,dbbinsreg)
 S3method(vcov,dbreg)
@@ -67,7 +70,9 @@ importFrom(stats,
   confint,
   formula,
   logLik,
+  model.frame,
   model.matrix,
+  na.pass,
   nobs,
   pt,
   qnorm,

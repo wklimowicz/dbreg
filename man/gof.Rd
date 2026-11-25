@@ -2,20 +2,26 @@
 % Please edit documentation in R/gof.R
 \name{gof}
 \alias{gof}
-\title{Calculate goodness-of-fit metrics for dbreg objects}
+\alias{gof.dbreg}
+\alias{gof.dbglm}
+\title{Calculate goodness-of-fit metrics for dbreg and dbglm objects}
 \usage{
 gof(object, ...)
+
+\method{gof}{dbreg}(object, ...)
+
+\method{gof}{dbglm}(object, ...)
 }
 \arguments{
-\item{object}{A `dbreg` object.}
+\item{object}{A `dbreg` or `dbglm` object.}
 
-\item{...}{Additional arguments (currently unused)}
+\item{...}{Additional arguments (currently unused).}
 }
 \value{
-Named vector with r2, adj_r2, and rmse
+Named numeric vector of goodness-of-fit statistics.
 }
 \description{
-Calculate goodness-of-fit metrics for dbreg objects
+Calculate goodness-of-fit metrics for dbreg and dbglm objects
 }
 \examples{
 mod = dbreg(Temp ~ Wind | Month, data = airquality)

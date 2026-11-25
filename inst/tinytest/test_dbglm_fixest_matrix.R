@@ -1,7 +1,13 @@
-# Exhaustive fixest parity & P0 regression test matrix for dbglm() and dbreg()
+# Exhaustive fixest parity & regression test matrix for dbglm() and dbreg()
 library(tinytest)
 library(dbreg)
+if (!requireNamespace("fixest", quietly = TRUE)) {
+  exit_file("fixest not installed")
+}
 library(fixest)
+fixest::setFixest_nthreads(1L)
+old_opt = options(dbreg.threads = 2L)
+on.exit(options(old_opt), add = TRUE)
 
 set.seed(2026)
 

@@ -90,106 +90,6 @@ execute_moments_strategy = function(inputs) {
   )
 }
 
-#' Solve weighted multi-way FE demeaning on compressed cells in memory
-#'
-#' Eliminates the largest FE family via exact Schur complement and solves the
-#' reduced system by dense Cholesky (when reduced size <= 2048) or Block-Jacobi
-#' preconditioned Conjugate Gradients + Irons-Tuck MAP refinement.
-#' @keywords internal
-demean_cells_in_memory = function(Y, w, codes, sizes, tol = 1e-11, max_iter = 1000L) {
-  n_fe = length(codes)
-  n = nrow(Y)
-  M = ncol(Y)
-  if (n_fe == 1L) {
-    g = codes[[1L]]
-    h = as.numeric(rowsum(w, g, reorder = TRUE))
-    b = rowsum(Y * w, g, reorder = TRUE)
-    means = b / h
-    return(Y - means[g, , drop = FALSE])
-  }
-
-  # Center Y by global weighted mean for numerical stability
-  w_sum = sum(w)
-  if (w_sum > 0) {
-    mu = as.numeric(crossprod(w, Y)) / w_sum
-    Y = sweep(Y, 2L, mu, "-")
-  }
-
-  # Precompute per-FE inverse group weights
-  h_list = lapply(seq_len(n_fe), function(k) as.numeric(rowsum(w, codes[[k]], reorder = TRUE)))
-
-  # Eliminate the largest FE family (big_k) via Schur complement
-  big_k = which.max(sizes)
-  rest_k = setdiff(seq_len(n_fe), big_k)
-  G_big = sizes[big_k]
-  G_rest = sum(sizes[rest_k])
-  c_big = codes[[big_k]]
-  h_big = h_list[[big_k]]
-
-  if (G_rest <= 2048L && length(rest_k) == 1L) {
-    # Fast 2-way exact Schur Cholesky
-    r_k = rest_k[1L]
-    c_rest = codes[[r_k]]
-    h_rest = h_list[[r_k]]
-    C = Matrix::sparseMatrix(i = c_big, j = c_rest, x = w, dims = c(G_big, G_rest))
-    C_scaled = C
-    C_scaled@x = C_scaled@x / h_big[C_scaled@i + 1L]
-    S = diag(h_rest, G_rest) - as.matrix(Matrix::crossprod(C, C_scaled))
-
-    b_big = rowsum(Y * w, c_big, reorder = TRUE)
-    b_rest = rowsum(Y * w, c_rest, reorder = TRUE)
-    rhs2 = b_rest - as.matrix(Matrix::crossprod(C_scaled, b_big))
-
-    sdiag = sqrt(pmax(diag(S), 0))
-    pos = which(is.finite(sdiag) & sdiag^2 > 1e-11 * h_rest)
-    u2 = matrix(0, G_rest, M)
-    if (length(pos)) {
-      C_mat = S[pos, pos, drop = FALSE] / outer(sdiag[pos], sdiag[pos])
-      piv = suppressWarnings(chol(C_mat, pivot = TRUE, tol = 1e-11))
-      rk = attr(piv, "rank")
-      if (!is.null(rk) && rk >= 1L) {
-        keep = pos[attr(piv, "pivot")[seq_len(rk)]]
-        sc = sdiag[keep]
-        fac = tryCatch(chol(S[keep, keep, drop = FALSE] / outer(sc, sc)), error = function(e) NULL)
-        if (!is.null(fac)) {
-          u2[keep, ] = backsolve(fac, backsolve(fac, rhs2[keep, , drop = FALSE] / sc, transpose = TRUE)) / sc
-        }
-      }
-    }
-    u1 = (b_big - as.matrix(C %*% u2)) / h_big
-    return(Y - u1[c_big, , drop = FALSE] - u2[c_rest, , drop = FALSE])
-  }
-
-  # General Q-way Irons-Tuck accelerated MAP on the C cells
-  sweep_once = function(V) {
-    for (k in seq_len(n_fe)) {
-      g = codes[[k]]
-      means = rowsum(V * w, g, reorder = TRUE) / h_list[[k]]
-      V = V - means[g, , drop = FALSE]
-    }
-    V
-  }
-  for (it in seq_len(max_iter)) {
-    Y1 = sweep_once(Y)
-    max_diff = max(abs(Y1 - Y))
-    if (is.finite(max_diff) && max_diff <= tol) {
-      return(Y1)
-    }
-    Y2 = sweep_once(Y1)
-    d1 = Y2 - Y1
-    d2 = d1 - (Y1 - Y)
-    for (m in seq_len(M)) {
-      denom = sum(w * d2[, m]^2)
-      if (is.finite(denom) && denom > 1e-30) {
-        alpha = sum(w * d1[, m] * d2[, m]) / denom
-        Y2[, m] = Y2[, m] - alpha * d1[, m]
-      }
-    }
-    Y = sweep_once(Y2)
-  }
-  Y
-}
-
 #' Fast local C++17 / OpenMP HDFE solver for DuckDB inputs
 #'
 #' Scans the required columns once from DuckDB into our compiled C++17 / OpenMP
@@ -197,7 +97,8 @@ demean_cells_in_memory = function(Y, w, codes, sizes, tol = 1e-11, max_iter = 10
 #' and multi-pass CTE joins.
 #' @keywords internal
 execute_local_hdfe_cpp = function(inputs, xvars_sql, xvar_names) {
-  if (!isTRUE(getOption("dbreg.local_solver", TRUE))) {
+  if (!isTRUE(getOption("dbreg.local_solver", TRUE)) ||
+      identical(getOption("dbreg.demean_solver", "auto"), "sql_ap")) {
     return(NULL)
   }
   conn = inputs[["conn"]]
@@ -205,13 +106,9 @@ execute_local_hdfe_cpp = function(inputs, xvars_sql, xvar_names) {
   fe = inputs[["fe"]]
   vcov_type_req = inputs[["vcov_type_req"]]
   if (!identical(backend, "duckdb") ||
-      length(fe) < 2L ||
+      length(fe) < 1L ||
       isTRUE(inputs[["sql_only"]]) ||
       isTRUE(inputs[["data_only"]]) ||
-      !is.null(getOption("dbreg.ap_method")) ||
-      !is.null(getOption("dbreg.ap_max_iter")) ||
-      !is.null(getOption("dbreg.ap_tol")) ||
-      !is.null(getOption("dbreg.ap_batch_size")) ||
       !(vcov_type_req %in% c("iid", "hc1", "cluster"))) {
     return(NULL)
   }
@@ -224,14 +121,18 @@ execute_local_hdfe_cpp = function(inputs, xvars_sql, xvar_names) {
   mem_budget = getOption("dbreg.local_solver_max_bytes", 2.5e9)
   n_total_est = inputs[["n_total_est"]]
   if (is.null(n_total_est) || !is.finite(n_total_est)) {
-    cnt_df = tryCatch(
-      dbGetQuery(conn, paste("SELECT CAST(COUNT(*) AS BIGINT) AS n", from_statement)),
-      error = function(e) NULL
-    )
-    if (is.null(cnt_df) || nrow(cnt_df) != 1L) {
-      return(NULL)
+    if (!is.null(inputs[["data"]])) {
+      n_total_est = as.numeric(nrow(inputs[["data"]]))
+    } else {
+      cnt_df = tryCatch(
+        dbGetQuery(conn, paste("SELECT", sql_count(conn, "n"), from_statement)),
+        error = function(e) NULL
+      )
+      if (is.null(cnt_df) || nrow(cnt_df) != 1L) {
+        return(NULL)
+      }
+      n_total_est = as.numeric(cnt_df[["n"]])
     }
-    n_total_est = as.numeric(cnt_df[["n"]])
     inputs[["n_total_est"]] = n_total_est
   }
   if (!is.finite(n_total_est) || n_total_est < 1 || n_total_est * ncols_fetch * 8 > mem_budget) {
@@ -367,10 +268,7 @@ execute_1fe_moments_fast = function(inputs, xvars_sql, xvar_names) {
       isTRUE(inputs[["sql_only"]]) ||
       isTRUE(inputs[["data_only"]]) ||
       isTRUE(inputs[["has_extreme_offset"]]) ||
-      !is.null(getOption("dbreg.ap_method")) ||
-      !is.null(getOption("dbreg.ap_max_iter")) ||
-      !is.null(getOption("dbreg.ap_tol")) ||
-      !is.null(getOption("dbreg.ap_batch_size"))) {
+      identical(getOption("dbreg.demean_solver", "auto"), "sql_ap")) {
     return(NULL)
   }
   if (isTRUE(inputs[["verbose"]])) {
@@ -484,8 +382,8 @@ execute_1fe_moments_fast = function(inputs, xvars_sql, xvar_names) {
     sum_wym_sq = as.numeric(df[["sum_wym_sq"]])
     tss_total = cross[1L, 1L] + max(0, sum_wym_sq - (sum_wy_raw^2) / sum_w)
   } else {
-    # Low-memory no-join path for m > 6 (e.g. many-covariates with 21 variables):
-    # only m SUM() states per group in the GROUP BY hash table, plus 1 ungrouped raw moments pass.
+    # Low-memory no-join path for m > 6: only m SUM() states per group in the
+    # GROUP BY hash table, plus 1 ungrouped raw moments pass.
     raw_terms = c(
       "CAST(COUNT(*) AS BIGINT) AS n_total",
       if (is.null(w_col)) paste0(cast_dbl("COUNT(*)"), " AS sum_w") else "SUM(__w_in) AS sum_w",
@@ -615,10 +513,7 @@ execute_cell_moments_fast = function(inputs, xvars_sql, xvar_names) {
       isTRUE(inputs[["sql_only"]]) ||
       isTRUE(inputs[["data_only"]]) ||
       isTRUE(inputs[["has_extreme_offset"]]) ||
-      !is.null(getOption("dbreg.ap_method")) ||
-      !is.null(getOption("dbreg.ap_max_iter")) ||
-      !is.null(getOption("dbreg.ap_tol")) ||
-      !is.null(getOption("dbreg.ap_batch_size"))) {
+      identical(getOption("dbreg.demean_solver", "auto"), "sql_ap")) {
     return(NULL)
   }
   sample_df = inputs[["sample_df"]]
@@ -639,7 +534,7 @@ execute_cell_moments_fast = function(inputs, xvars_sql, xvar_names) {
   group_expr = paste(group_cols, collapse = ", ")
   default_cap = if (identical(backend, "spark")) 50000L else 15000L
   c_max = if (is.null(inputs[["compress_nmax"]])) default_cap else as.integer(min(inputs[["compress_nmax"]], default_cap))
-  max_ratio = if (identical(backend, "spark")) 0.50 else 0.50
+  max_ratio = 0.50
   n_total_est = inputs[["n_total_est"]]
   cell_cap = if (!is.null(n_total_est) && is.finite(n_total_est)) {
     min(default_cap, as.integer(floor(max_ratio * n_total_est)), c_max)
@@ -649,29 +544,27 @@ execute_cell_moments_fast = function(inputs, xvars_sql, xvar_names) {
   if (!is.finite(cell_cap) || cell_cap < 1L) {
     return(NULL)
   }
-  if (backend %in% c("duckdb", "spark")) {
-    # Fast 4096-row prefix probe: putting LIMIT inside the subquery prevents
-    # scanning/hashing the entire table when every row is a unique cell.
-    probe_sql = paste0(
-      "SELECT CAST(COUNT(*) AS BIGINT) AS g FROM (SELECT DISTINCT ", group_expr,
-      " FROM (", sql_limit(paste("SELECT", group_expr, from_statement), 4096L, backend), ") s) t"
+  # Fast 4096-row prefix probe: putting LIMIT inside the subquery prevents
+  # scanning/hashing the entire table when every row is a unique cell.
+  probe_sql = paste0(
+    "SELECT ", sql_count(conn, "g"), " FROM (SELECT DISTINCT ", group_expr,
+    " FROM (", sql_limit(paste("SELECT", group_expr, from_statement), 4096L, backend), ") s) t"
+  )
+  g_probe = tryCatch(as.numeric(dbGetQuery(conn, probe_sql)[["g"]]), error = function(e) NA_real_)
+  if (!is.finite(g_probe) || g_probe > 2048L) {
+    return(NULL)
+  }
+  # On remote Spark/Databricks, verify total distinct cells <= cell_cap using
+  # a 1-integer COUNT(*) before pulling wide COVAR_POP columns over ODBC.
+  if (identical(backend, "spark")) {
+    cnt_sql = paste0(
+      "SELECT ", sql_count(conn, "g"), " FROM (",
+      sql_limit(paste("SELECT 1 AS __one", from_statement, "GROUP BY", group_expr), cell_cap + 1L, backend),
+      ") _cg"
     )
-    g_probe = tryCatch(as.numeric(dbGetQuery(conn, probe_sql)[["g"]]), error = function(e) NA_real_)
-    if (!is.finite(g_probe) || g_probe > 2048L) {
+    g_tot = tryCatch(as.numeric(dbGetQuery(conn, cnt_sql)[["g"]]), error = function(e) NA_real_)
+    if (!is.finite(g_tot) || g_tot < 1 || g_tot > cell_cap) {
       return(NULL)
-    }
-    # On remote Spark/Databricks, verify total distinct cells <= cell_cap using
-    # a 1-integer COUNT(*) before pulling wide COVAR_POP columns over ODBC.
-    if (identical(backend, "spark")) {
-      cnt_sql = paste0(
-        "SELECT CAST(COUNT(*) AS BIGINT) AS g FROM (",
-        sql_limit(paste("SELECT 1 AS __one", from_statement, "GROUP BY", group_expr), cell_cap + 1L, backend),
-        ") _cg"
-      )
-      g_tot = tryCatch(as.numeric(dbGetQuery(conn, cnt_sql)[["g"]]), error = function(e) NA_real_)
-      if (!is.finite(g_tot) || g_tot < 1 || g_tot > cell_cap) {
-        return(NULL)
-      }
     }
   }
   if (isTRUE(inputs[["verbose"]])) {
@@ -786,9 +679,26 @@ execute_cell_moments_fast = function(inputs, xvars_sql, xvar_names) {
   sizes = vapply(codes, max, integer(1))
   n_fe_levels = as.numeric(sizes)
 
-  # Demean cell means (when cluster_var is not in fe, cells may repeat FE tuples,
-  # which demean_cells_in_memory handles naturally via w-weighted group sums)
-  Y_tilde = demean_cells_in_memory(Y_raw, w, codes, sizes)
+  # Demean cell means via the compiled C++17 / OpenMP HDFE solver
+  threads = as.integer(getOption("dbreg.threads", 2L))
+  if (!is.finite(threads) || threads < 1L) threads = 2L
+  dm_res = tryCatch(
+    .Call(
+      "dbreg_fe_demean_matrix_cpp",
+      Y_raw,
+      codes,
+      w,
+      as.numeric(getOption("dbreg.ap_tol", 1e-11)),
+      as.integer(getOption("dbreg.fe_max_iter", 10000L)),
+      threads,
+      PACKAGE = "dbreg"
+    ),
+    error = function(e) NULL
+  )
+  if (is.null(dm_res) || !isTRUE(dm_res[["converged"]])) {
+    return(NULL)
+  }
+  Y_tilde = dm_res[["Y"]]
   if (any(!is.finite(Y_tilde))) {
     return(NULL)
   }
@@ -1194,8 +1104,8 @@ execute_mundlak_strategy = function(inputs) {
     vcov = vcov_mat,
     fml = fml,
     yvar = yvar,
-    xvars = standardize_coef_names(xvar_names),
-    collin.var = fit[["dropped"]],
+    xvars = standardize_coef_names(intersect(xvar_names, fit[["x"]])),
+    collin.var = standardize_coef_names(fit[["dropped"]]),
     fe = fe,
     weights = weights,
     query_string = mundlak_sql,
@@ -1240,7 +1150,8 @@ execute_compress_strategy = function(inputs) {
       table_ref,
       expand = "interactions",
       fe_vars = fe,
-      intercept = intercept
+      intercept = intercept,
+      schema_cache = inputs[["schema_zero"]]
     )
     
     # Build SELECT expressions with aliases
@@ -1277,7 +1188,8 @@ execute_compress_strategy = function(inputs) {
     from_statement,
     "\n    GROUP BY ",
     group_cols_sql,
-    "\n    )\n    SELECT\n    *,\n    sum_wy / sum_w AS mean_Y,\n    sqrt(sum_w) AS wts,\n",
+    "\n    )\n    SELECT\n    *,\n    ",
+    sql_cast_double("sum_wy", conn), " / sum_w AS mean_Y,\n    sqrt(sum_w) AS wts,\n",
     # Cell ids, reproducible in later queries (see compute_meat_cluster_compress_sql())
     "    ROW_NUMBER() OVER (ORDER BY ", group_cols_sql, ") AS dbreg_cell\n    FROM cte"
   )
@@ -1438,11 +1350,16 @@ execute_compress_strategy = function(inputs) {
   coeftable = gen_coeftable(betahat, vcov_mat, max(nobs_orig - ncol(X), 1))
 
   # Coefficient names for xvars (excluding intercept and FE dummies)
-  # Match coefficients that start with any design_var name
+  # Match FE dummy column names explicitly so a regressor like `f` never
+  # matches an FE dummy like `firmB` via prefix regex.
   all_coef_names = rownames(coeftable)
-  all_coef_names = all_coef_names[all_coef_names != "(Intercept)"]
-  design_pattern = paste0("^(", paste(standardize_coef_names(design_vars), collapse = "|"), ")")
-  coef_names = all_coef_names[grepl(design_pattern, all_coef_names)]
+  fe_dummy_names = character(0)
+  if (length(fe)) {
+    fe_dummy_names = unlist(lapply(fe, function(f) {
+      paste0(f, levels(compressed_dat[[f]]))
+    }), use.names = FALSE)
+  }
+  coef_names = setdiff(all_coef_names, c("(Intercept)", fe_dummy_names))
 
   return(
     list(

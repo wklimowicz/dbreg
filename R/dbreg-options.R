@@ -8,19 +8,27 @@
 #' - `dbreg.verbose`: Default for the `verbose` argument of [dbreg()],
 #'   [dbglm()], [dbivreg()] and [dbbinsreg()]. Default `FALSE`.
 #'
-#' @section Alternating projections:
-#' Alternating projections (AP) recover exact fixed effects when the
-#' `"demean"` strategy can't demean analytically, e.g. for unbalanced or
-#' weighted two-way FE, or three or more FE. Used by [dbreg()] and [dbivreg()].
+#' @section Local C++ HDFE solver:
+#' Used by [dbreg()] (on DuckDB when `strategy = "demean"`) and [dbglm()].
 #'
-#' - `dbreg.ap_max_iter`: Maximum number of AP cycles. Default `10000`.
+#' - `dbreg.demean_solver`: Solver routing for `strategy = "demean"`. Default
+#'   `"auto"` enables 1-FE SQL moments, cell-moments, and the local C++ HDFE
+#'   solver; set `"sql_ap"` to force pure-SQL alternating projections.
 #' - `dbreg.local_solver`: Logical; enable local C++17 / OpenMP HDFE solver on
 #'   DuckDB connections. Default `TRUE`.
 #' - `dbreg.local_solver_max_bytes`: Maximum estimated scan bytes for the local
-#'   C++ HDFE solver before falling back to SQL AP. Default `2.5e9`.
+#'   C++ HDFE solver before falling back to SQL AP (or erroring in `dbglm()`).
+#'   Default `2.5e9`.
 #' - `dbreg.threads`: Number of OpenMP threads for the local C++ solver. Default `2L`.
 #' - `dbreg.fe_max_iter`: Maximum PCG / MAP iterations for the local C++ HDFE
 #'   solver. Default `10000L`.
+#'
+#' @section Alternating projections:
+#' Alternating projections (AP) recover exact fixed effects in SQL when
+#' `"demean"` cannot demean analytically (e.g., unbalanced or weighted two-way
+#' FE, or three or more FE on remote backends). Used by [dbreg()] and [dbivreg()].
+#'
+#' - `dbreg.ap_max_iter`: Maximum number of AP cycles. Default `10000`.
 #' - `dbreg.ap_tol`: Convergence tolerance, i.e. the largest absolute
 #'   (weighted) group mean left in any demeaned variable. Default `1e-10`. On
 #'   large datasets, AP can stall around `1e-8` because of floating-point

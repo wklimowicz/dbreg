@@ -11,7 +11,7 @@ dbglm_control(
   step_max_halvings = 25L,
   collin_tol = 1e-10,
   fe_tol = getOption("dbreg.ap_tol", 1e-10),
-  fe_max_iter = 1000L,
+  fe_max_iter = getOption("dbreg.fe_max_iter", 1000L),
   ...
 )
 }
@@ -28,9 +28,9 @@ dbglm_control(
 
 \item{fe_tol}{Inner fixed-effect demeaning tolerance (default \code{getOption("dbreg.ap_tol", 1e-10)}).}
 
-\item{fe_max_iter}{Maximum inner fixed-effect solver iterations (default \code{1000L}).}
+\item{fe_max_iter}{Maximum inner fixed-effect solver iterations (default \code{getOption("dbreg.fe_max_iter", 1000L)}).}
 
-\item{...}{Additional control parameters (accepted for compatibility).}
+\item{...}{Additional arguments (currently unused; unrecognized arguments error).}
 }
 \value{
 A list of validated control parameters.

@@ -78,12 +78,16 @@ build_demean_frame = function(inputs, x_sql, x_names, tag = "dbreg") {
 
   use_ap = length(fe) > 2
   if (length(fe) == 2) {
-    is_balanced = inputs[["is_balanced"]]
-    if (is.null(is_balanced)) {
-      is_balanced = dbreg_is_balanced_panel(inputs)
-      inputs[["is_balanced"]] = is_balanced
+    if (!is.null(weights)) {
+      use_ap = TRUE
+    } else {
+      is_balanced = inputs[["is_balanced"]]
+      if (is.null(is_balanced)) {
+        is_balanced = dbreg_is_balanced_panel(inputs)
+        inputs[["is_balanced"]] = is_balanced
+      }
+      use_ap = !isTRUE(is_balanced)
     }
-    use_ap = !is.null(weights) || !isTRUE(is_balanced)
   }
   if (use_ap && verbose) {
     message(sprintf("[%s] Using alternating projections for FE demeaning", tag))

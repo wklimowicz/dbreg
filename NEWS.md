@@ -24,6 +24,8 @@ _This NEWS file is best viewed on our [website](https://grantmcdermott.com/dbreg
 
 ### New features
 
+- `nobs()` reports the number of estimation rows for `dbreg` and `dbivreg`
+  fits, as in `glance()`. GLMs report `converged`, `stop_reason` and `at_bound`.
 - Multiway and interacted clustering, with **fixest**-style syntax, e.g.
   `vcov = ~firm + year` give twoway clustering _a la_ Cameron, Gelbach and
   Miller (2011), while `vcov = ~firm^year` interacts the clusters. Also

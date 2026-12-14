@@ -168,6 +168,10 @@ superseded arguments for backwards compatibility.}
 \value{
 A list of class "dbreg" containing various slots, including a table
 of coefficients (which the associated \code{print} method will display).
+For GLMs, \code{converged} records whether the relative deviance criterion was
+met. \code{stop_reason} is \code{"deviance_tolerance"} or \code{"max_iter"}. A true
+\code{at_bound} records numerical saturation of a fitted mean. These values do
+not establish the existence of a finite maximum likelihood estimate.
 }
 \description{
 Leverages the power of databases to run regressions on very large datasets,

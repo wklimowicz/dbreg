@@ -189,7 +189,10 @@ glm_working_from = function(from_statement, fsql, lp, y, pw, offset = NULL) {
 # The deviance of the rows of a working source (glm_working_from()), as
 # aggregates, and read from their result: infinite when a row overflowed, with
 # attribute `at_bound` (whether any fitted value is at the bounds)
-glm_deviance_terms = c("SUM(dbreg_dev) AS dbreg_dev", "MAX(dbreg_over) AS dbreg_over", "MAX(dbreg_at_bound) AS dbreg_at_bound")
+glm_deviance_sql = function(conn, warm) {
+  loss = if (warm) dialect_accurate_sum(conn, "dbreg_dev") else "SUM(dbreg_dev)"
+  c(paste(loss, "AS dbreg_dev"), "MAX(dbreg_over) AS dbreg_over", "MAX(dbreg_at_bound) AS dbreg_at_bound")
+}
 glm_deviance = function(df) {
   structure(
     if (df[["dbreg_over"]] > 0) Inf else as.numeric(df[["dbreg_dev"]]),
@@ -281,19 +284,26 @@ glm_strategy = function(inputs) {
 parse_glm_control = function(control, family, conn) {
   if (is.null(control)) return(list())
   if (is.null(family)) stop("`glm_control` requires a GLM family.", call. = FALSE)
-  fields = "row_id"
+  fields = c("row_id", "etastart", "max_iter", "accept_max_iter", "compute_vcov")
   if (!is.list(control) || length(names(control)) != length(control) ||
       anyDuplicated(names(control)) || !all(names(control) %in% fields)) {
     stop("`glm_control` must be a named list of recognized GLM controls.", call. = FALSE)
   }
-  key = control[["row_id"]]
-  if (!is.null(key)) {
-    if (!is.character(key) || length(key) != 1L || is.na(key) || !nzchar(key)) {
-      stop("`glm_control$row_id` must name one input column.", call. = FALSE)
+  for (name in c("row_id", "etastart")) {
+    value = control[[name]]
+    if (!is.null(value) && (!is.character(value) || length(value) != 1L || is.na(value) || !nzchar(value))) {
+      stop(sprintf("`glm_control$%s` must name one input column.", name), call. = FALSE)
     }
-    if (is.null(conn) || dialect_regular_temp_tables(conn) || !dialect_temp_tables_hold_rows(conn)) {
-      stop("Retaining fitted links requires a caller-owned `conn` with session temporary tables.", call. = FALSE)
+  }
+  for (name in c("accept_max_iter", "compute_vcov")) {
+    value = control[[name]]
+    if (!is.null(value) && !identical(value, TRUE) && !identical(value, FALSE)) {
+      stop(sprintf("`glm_control$%s` must be TRUE or FALSE.", name), call. = FALSE)
     }
+  }
+  if (!is.null(control[["row_id"]]) &&
+      (is.null(conn) || dialect_regular_temp_tables(conn) || !dialect_temp_tables_hold_rows(conn))) {
+    stop("Retaining fitted links requires a caller-owned `conn` with session temporary tables.", call. = FALSE)
   }
   control
 }
@@ -311,16 +321,21 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
     "from_statement", "vcov_type_req", "verbose", "offset", "glm_control"
   ))
   row_id = glm_control[["row_id"]]
+  etastart = glm_control[["etastart"]]
+  compute_inference = !identical(glm_control[["compute_vcov"]], FALSE)
+  glm_deviance_terms = glm_deviance_sql(conn, !is.null(etastart))
   fsql = glm_family_sql(family, conn)
   binomial = fsql[["binomial"]]
   pw = if (is.null(weights)) "1.0" else weights
-  max_iter = getOption("dbreg.glm_max_iter", 25L)
+  max_iter = glm_control[["max_iter"]]
+  limit_arg = if (is.null(max_iter)) "dbreg.glm_max_iter" else "glm_control$max_iter"
+  if (is.null(max_iter)) max_iter = getOption("dbreg.glm_max_iter", 25L)
   tol = getOption("dbreg.glm_tol", 1e-8)
   valid_max_iter = length(max_iter) == 1L && is.numeric(max_iter) &&
     is.finite(max_iter) && max_iter >= 1 && max_iter <= .Machine[["integer.max"]] &&
     max_iter == floor(max_iter)
   if (!valid_max_iter) {
-    stop("`dbreg.glm_max_iter` must be a positive integer.", call. = FALSE)
+    stop(sprintf("`%s` must be a positive integer.", limit_arg), call. = FALSE)
   }
   max_iter = as.integer(max_iter)
   valid_tol = length(tol) == 1L && is.numeric(tol) && is.finite(tol) && tol > 0
@@ -401,16 +416,28 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
     }
   }
 
-  # Auxiliary columns must not alter which rows the model retains. Check
-  # the key only after dropping incomplete, zero-weight and perfect-fit rows.
-  if (!is.null(row_id)) {
-    key = row_id
-    valid = sql_not_nan(conn, from_statement, row_id)
-    if (length(valid)) key = paste("CASE WHEN", valid, "THEN", key, "END")
-    checks = c(dialect_count(conn, alias = "n"), dialect_count(conn, key, distinct = TRUE, alias = "n_keys"))
+  # Check auxiliary columns after sample selection, including perfect fits.
+  if (!is.null(row_id) || !is.null(etastart)) {
+    checks = dialect_count(conn, alias = "n")
+    if (!is.null(row_id)) {
+      key = row_id
+      valid = sql_not_nan(conn, from_statement, row_id)
+      if (length(valid)) key = paste("CASE WHEN", valid, "THEN", key, "END")
+      checks = c(checks, dialect_count(conn, key, distinct = TRUE, alias = "n_keys"))
+    }
+    if (!is.null(etastart)) {
+      checks = c(checks, dialect_count(conn, etastart, alias = "n_eta"),
+                 sprintf("MIN(%s) AS eta_lo", etastart), sprintf("MAX(%s) AS eta_hi", etastart))
+    }
     counts = db_query(conn, paste("SELECT", paste(checks, collapse = ", "), from_statement))
-    if (counts[["n_keys"]] != counts[["n"]]) {
+    if (!is.null(row_id) && counts[["n_keys"]] != counts[["n"]]) {
       stop("`glm_control$row_id` must be nonmissing and unique on the estimation sample.", call. = FALSE)
+    }
+    if (!is.null(etastart)) {
+      bounds = c(counts[["eta_lo"]], counts[["eta_hi"]])
+      if (counts[["n_eta"]] != counts[["n"]] || !is.numeric(bounds) || !all(is.finite(bounds))) {
+        stop("`glm_control$etastart` must be finite and numeric on the estimation sample.", call. = FALSE)
+      }
     }
   }
 
@@ -514,9 +541,9 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
   # every state is, from R, before its rows are evaluated, so that the tables
   # of one iteration aren't built on those of the last.
   hold_rows = dialect_temp_tables_hold_rows(conn)
-  materialize = function(state) {
+  materialize = function(state, compact = FALSE) {
     ks = vapply(state[["terms"]], `[[`, numeric(1), "k")
-    if (!length(ks) || (hold_rows && !anyDuplicated(ks))) {
+    if (!length(ks) || (!compact && hold_rows && !anyDuplicated(ks))) {
       return(state)
     }
     state[["terms"]] = lapply(seq_along(fe), function(k) {
@@ -537,7 +564,11 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
   # with the columns of a direct solve (fe_solver_base_select()), from which
   # the next frame solves if the step is accepted; without, the moments of
   # the next step are summed with the deviance, in one query.
-  evaluate = function(lp) {
+  evaluate = function(lp, last = FALSE) {
+    if (last) {
+      sql = paste("SELECT", paste(glm_deviance_terms, collapse = ", "), working_from(lp))
+      return(list(lp = lp, dev = glm_deviance(db_query(conn, sql))))
+    }
     if (length(fe)) {
       tb = tmp[["create"]](paste0(
         "SELECT ", paste(c(fe_solver_base_select(step, x_sql, sprintf("dbreg_fes_i%d", seq_along(fe))), "dbreg_dev", "dbreg_over", "dbreg_at_bound"), collapse = ", "),
@@ -567,13 +598,58 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
     live[["held"]] = intersect(live[["held"]], used)
   }
 
-  # The first step starts from glm()'s starting values; as in feglm(), the
-  # reference state of its step halving is eta = 1e-5 plus the offset, and
-  # its reference deviance that of eta = 1e-5
+  # Halving needs coefficients and FE, while the supplied link is just
+  # a column. Only if the first warm proposal overshoots, project that
+  # column (less offset) on the retained design at the same working weights.
+  warm_reference = function(active, start) {
+    aux = new.env()
+    env2env(step, aux)
+    # The response is now the starting predictor. Recompute the means
+    # for this projection, even when the solve cached working means.
+    aux[["fe_means"]] = NULL
+    aux[["yvar"]] = "dbreg_start"
+    # A no-FE trial may already have replaced step's working source with
+    # the rejected proposal. Rebuild the source at the supplied link.
+    aux[["from_statement"]] = paste0(
+      "FROM (SELECT *, dbreg_eta", if (!is.null(offset)) paste0(" - ", offset),
+      " AS dbreg_start ", working_from(start), ") dbreg_initial"
+    )
+    if (length(fe)) {
+      cols = fe_solver_base_select(aux, x_sql, sprintf("dbreg_fes_i%d", seq_along(fe)))
+      base = tmp[["create"]](paste("SELECT", paste(cols, collapse = ", "), aux[["from_statement"]]))
+      on.exit(tmp[["drop"]](base))
+      ref = build_fe_solver_frame(aux, x_sql, x_names, max_collect = fe_opts[["max_collect"]], base = base)
+      on.exit(ref[["cleanup"]](), add = TRUE, after = FALSE)
+    } else {
+      ref = build_base_frame(aux, x_sql, x_names)
+    }
+    sql = frame_moments_sql(ref, "dbreg_start", x_names, conn)
+    S = cross_moments(db_query(conn, sql), x_names, "dbreg_start", intercept = ref[["intercept"]])
+    prior = fit_ols(S, "dbreg_start", active)[["coef"]]
+    prior = setNames(as.numeric(prior), active)
+    if (length(fe)) {
+      state = frame_state(ref, prior[x_names])
+      # Copy only terms backed by tables that the auxiliary fit will drop.
+      if (length(ref[["fe_values"]][["value_tables"]])) state = materialize(state, compact = TRUE)
+      return(state)
+    }
+    list(b = prior[x_names], c = if (intercept) prior[["(Intercept)"]] else 0, terms = list())
+  }
+
+  # Cold fits keep glm()'s initialization and feglm()'s halving reference.
   old = list(b = 0, c = 1e-5, terms = list())
-  dev_old = glm_deviance(db_query(conn, paste0("SELECT ", paste(glm_deviance_terms, collapse = ", "), " ", working_from(list(eta = "1e-05")))))
+  if (is.null(etastart)) {
+    dev_old = glm_deviance(db_query(conn, paste0("SELECT ", paste(glm_deviance_terms, collapse = ", "), " ", working_from(list(eta = "1e-05")))))
+  } else {
+    # etastart is the safe input alias, including the offset.
+    fsql[["start"]] = paste0("t.", etastart)
+  }
   pass = evaluate(list(eta = glm_fill(fsql[["start"]], y = y_sql, w = pw), joins = key_joins, select = idx_select))
   frame_pass = NULL
+  if (!is.null(etastart)) {
+    dev_old = pass[["dev"]]
+    if (!is.finite(dev_old)) stop("The warm start has nonfinite deviance.", call. = FALSE)
+  }
   dropped = character(0)
   x_center = NULL
   converged = FALSE
@@ -656,24 +732,35 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
       new[["b"]] = new[["b"]][keep]
     }
 
-    # Step halving (feglm()): while the deviance is not finite or has grown,
-    # unless the step has converged; at the first step, a finite deviance
-    # after two halvings suffices
+    # A warm start has a real reference deviance. Require a non-increasing
+    # first step up to rounding, independently of the outer iteration cap.
+    warm_first = iter == 1L && !is.null(etastart)
+    last = iter == max_iter && !is.null(etastart)
     new = materialize(new)
-    cand = evaluate(state_eta(new))
+    cand = evaluate(state_eta(new), last)
     dev = cand[["dev"]]
     dev_evol = dev - dev_old
     h = 0L
     step_converged = is.finite(dev) && (abs(dev_evol) < tol || abs(dev_evol) / (0.1 + abs(dev)) < tol)
+    if (warm_first) {
+      slack = 64 * .Machine[["double.eps"]] * (1 + abs(dev_old))
+      step_converged = is.finite(dev) && dev <= dev_old + slack
+      if (!step_converged) old = warm_reference(fit[["x"]], pass[["lp"]])
+    }
     while (!step_converged && (!is.finite(dev) || dev > dev_old)) {
-      if (h == max_iter && !is.finite(dev)) {
-        stop(sprintf("[dbreg] IRLS diverged at iteration %d: step halving found no finite deviance.", iter), call. = FALSE)
+      if (warm_first) {
+        if (h == 25L) stop("The first warm IRLS step did not decrease deviance after 25 halvings.", call. = FALSE)
+      } else {
+        # The usual feglm() rule accepts a finite first step after two halvings.
+        if (h == max_iter && !is.finite(dev)) {
+          stop(sprintf("[dbreg] IRLS diverged at iteration %d: step halving found no finite deviance.", iter), call. = FALSE)
+        }
+        if (h == max_iter || (iter == 1 && is.finite(dev) && h >= 2)) break
       }
-      if (h == max_iter || (iter == 1 && is.finite(dev) && h >= 2)) break
       h = h + 1L
       drop_pass(cand)
       new = halfway(old, new)
-      cand = evaluate(state_eta(new))
+      cand = evaluate(state_eta(new), last)
       dev = cand[["dev"]]
     }
     if (h) {
@@ -691,9 +778,10 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
     }
     if (converged) break
   }
-  if (!converged) {
+  max_iter_accepted = !converged && isTRUE(glm_control[["accept_max_iter"]])
+  if (!converged && !max_iter_accepted) {
     warning(sprintf(
-      "[dbreg] IRLS did not converge in %d iterations (see `dbreg.glm_max_iter`).%s", max_iter,
+      "[dbreg] IRLS did not converge in %d iterations (see `%s`).%s", max_iter, limit_arg,
       if (h) " The coefficients are those of the last, halved, step, and their standard errors are approximate." else ""
     ), call. = FALSE)
   }
@@ -737,30 +825,36 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
   p = length(fit[["x"]])
   df_fe = if (length(fe)) sum(n_fe_levels) - (length(fe) - 1) else 0
   df_res = max(n_total - p - df_fe, 1)
-  n_params = p + df_fe - nested_fe_df(inputs, n_fe_levels, from_statement)
-  fixed_dispersion = glm_fixed_dispersion(family)
   # iid, as fixest: the dispersion (1, or the Pearson statistic over df_res,
   # i.e. the last step's RSS over it) times (n - 1) / (n - K). Recompute
   # the RSS from row residuals when its moment formula cancels.
-  dispersion = if (fixed_dispersion) {
-    1
+  if (compute_inference) {
+    n_params = p + df_fe - nested_fe_df(inputs, n_fe_levels, from_statement)
+    dispersion = if (glm_fixed_dispersion(family)) {
+      1
+    } else {
+      fit_rss(fit, frame, "dbreg_z", S, step) / df_res
+    }
+    vcov_mat = compute_vcov(
+      vcov_type = vcov_type_req,
+      strategy = chosen_strategy,
+      XtX_inv = fit[["bread"]],
+      rss = (n_total - 1) * dispersion, # (compute_vcov() divides rss by df_res)
+      df_res = df_res,
+      nobs_orig = n_total,
+      n_params = n_params,
+      meat = fit_meat(fit, frame, "dbreg_z", step)
+    )
   } else {
-    fit_rss(fit, frame, "dbreg_z", S, step) / df_res
+    columns = rownames(coef_state)
+    vcov_mat = matrix(NA_real_, length(columns), length(columns), dimnames = list(columns, columns))
+    attr(vcov_mat, "type") = "none"
   }
-  vcov_mat = compute_vcov(
-    vcov_type = vcov_type_req,
-    strategy = chosen_strategy,
-    XtX_inv = fit[["bread"]],
-    rss = (n_total - 1) * dispersion, # (compute_vcov() divides rss by df_res)
-    df_res = df_res,
-    nobs_orig = n_total,
-    n_params = n_params,
-    meat = fit_meat(fit, frame, "dbreg_z", step)
-  )
   est = uncenter_fit(coef_state, vcov_mat, x_center, "dbreg_z")
   est[["vcov"]] = fix_multiway_vcov(est[["vcov"]])
 
   result = list(
+    max_iter_accepted = max_iter_accepted,
     coeftable = gen_coeftable(est[["coef"]], est[["vcov"]], df_res, family),
     vcov = est[["vcov"]],
     fml = fml,

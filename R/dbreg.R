@@ -131,6 +131,17 @@
 #'   `eta` (link predictor including fixed effects and offset). Supply
 #'   an open `conn` that supports session temporary tables and remove
 #'   the table with `DBI::dbRemoveTable(conn, fit$fitted_table)` when done.
+#'   For a warm start, supply `etastart` as the name of a numeric column
+#'   containing the full starting linear predictor, including any offset.
+#'   Use a predictor from the same model. If the first Fisher step needs
+#'   halving, the starting predictor is projected onto the fitted design.
+#'   Failure to find a decreasing step is an error.
+#'   `max_iter` overrides `dbreg.glm_max_iter` for this fit only.
+#'   `accept_max_iter = TRUE` allows a capped fit without a warning. The
+#'   returned `max_iter_accepted` is true only if this option was used and
+#'   the fit reached the limit without meeting the convergence criterion.
+#'   `compute_vcov = FALSE` skips covariance estimation and returns missing
+#'   covariance, standard errors, test statistics and p-values.
 #' @param ... Additional arguments. Currently ignored, except to handle
 #'   superseded arguments for backwards compatibility.
 #'
@@ -532,7 +543,8 @@ process_dbreg_inputs = function(inputs) {
   src = safe_source(
     conn,
     from_statement,
-    c(model_vars(fml_parsed[["fml"]]), weights, cluster_var, offset, glm_control[["row_id"]]),
+    c(model_vars(fml_parsed[["fml"]]), weights, cluster_var, offset,
+      glm_control[["row_id"]], glm_control[["etastart"]]),
     project = !is.null(family) || !is.null(offset)
   )
   from_statement = src[["from_statement"]]
@@ -544,6 +556,7 @@ process_dbreg_inputs = function(inputs) {
   cluster_var = src[["to_safe"]](cluster_var)
   cluster_dims = if (!is.null(cluster_dims)) lapply(cluster_dims, src[["to_safe"]])
   glm_control[["row_id"]] = src[["to_safe"]](glm_control[["row_id"]])
+  glm_control[["etastart"]] = src[["to_safe"]](glm_control[["etastart"]])
   fml = fml_parsed[["fml"]]
   yvar = fml_parsed[["yvar"]]
   xvars = fml_parsed[["xvars"]]

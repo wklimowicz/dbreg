@@ -548,6 +548,49 @@ options(op)
 expect_silent(dbreg(bin ~ x1 + x2, data = dat, family = binomial))
 expect_silent(dbreg(cnt ~ x1 + x2 | fe1 + fe2, data = dat, family = poisson))
 
+## Complementary log-log deviance ----
+local({
+  old = options(dbreg.glm_tol = 1e-8)
+  on.exit(options(old))
+  con = DBI::dbConnect(duckdb::duckdb(config = list(threads = "1")))
+  on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
+
+  # Full rank. Both outcomes at x = 0 and x = 1 rule out separation.
+  n = c(95, 5, 50, 450, 1)
+  d = data.frame(x = rep(c(0, 0, 1, 1, 3), n), y = rep(c(0, 1, 0, 1, 0), n))
+  fit = dbreg(y ~ x, data = d, conn = con, family = binomial("cloglog"))
+  eta = predict(fit, newdata = d, type = "link")
+  dev = function(e) -2 * sum(ifelse(d$y == 1, log(-expm1(-exp(e))), -exp(e)))
+  expect_equal(fit$deviance, dev(eta), tolerance = 1e-10)
+  expect_true(dev(eta) < dev(-0.66 + 1.26 * d$x))
+  expect_true(fit$iterations < 25L)
+
+  # Rounding errors in the log ratios are amplified by the prior weights.
+  exact = data.frame(y = rep(c(.8, .9), 2), x = rep(0:1, 2), w = 1e9)
+  m = dbreg(y ~ x, data = exact, conn = con, weights = ~w, family = quasibinomial("cloglog"))
+  expect_true(m[["iterations"]] < 25L)
+  expect_equal(m[["deviance"]], 0)
+
+  # Binary, fractional and vanishing hazards. The survival cost must keep
+  # increasing after the bounded working mean reaches 1 - machine epsilon.
+  z = expand.grid(y = c(0, 1, .35), eta = c(-1000, -400, -25, -18, -3, 0, 4, 20, 701), w = c(.2, 1))
+  z$id = seq_len(nrow(z))
+  DBI::dbWriteTable(con, "loss_probe", z)
+  kernel = dbreg:::glm_family_sql(binomial("cloglog"), con)
+  rows = DBI::dbGetQuery(con, paste("SELECT id, dbreg_dev AS dev, dbreg_over AS over_flag",
+    dbreg:::glm_working_from("FROM loss_probe", kernel, list(eta = "t.eta"), "y", "w"),
+    "ORDER BY id"))
+  entropy = ifelse(z$y > 0, z$y * log(z$y), 0) + ifelse(z$y < 1, (1 - z$y) * log1p(-z$y), 0)
+  over = z$eta > 700 & z$y < 1
+  expect_equal(as.logical(rows$over_flag), over)
+  hazard = exp(pmin(z$eta, 700))
+  logp = ifelse(z$eta < -700, z$eta, log(-expm1(-hazard)))
+  reference = 2 * z$w * (entropy - z$y * logp + (1 - z$y) * hazard)
+  expect_true(max((abs(rows$dev - reference) / (1 + abs(reference)))[!over]) < 1e-12)
+  expect_true(all(is.finite(rows$dev)))
+  expect_true(all(rows$dev[over] == 0))
+})
+
 ## Integer regressors (DECIMAL literals on DuckDB) ----
 set.seed(8)
 yr = data.frame(year = sample(1990:2020, 500, TRUE))

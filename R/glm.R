@@ -278,6 +278,26 @@ glm_strategy = function(inputs) {
   if (length(fe)) "demean" else "moments"
 }
 
+parse_glm_control = function(control, family, conn) {
+  if (is.null(control)) return(list())
+  if (is.null(family)) stop("`glm_control` requires a GLM family.", call. = FALSE)
+  fields = "row_id"
+  if (!is.list(control) || length(names(control)) != length(control) ||
+      anyDuplicated(names(control)) || !all(names(control) %in% fields)) {
+    stop("`glm_control` must be a named list of recognized GLM controls.", call. = FALSE)
+  }
+  key = control[["row_id"]]
+  if (!is.null(key)) {
+    if (!is.character(key) || length(key) != 1L || is.na(key) || !nzchar(key)) {
+      stop("`glm_control$row_id` must name one input column.", call. = FALSE)
+    }
+    if (is.null(conn) || dialect_regular_temp_tables(conn) || !dialect_temp_tables_hold_rows(conn)) {
+      stop("Retaining fitted links requires a caller-owned `conn` with session temporary tables.", call. = FALSE)
+    }
+  }
+  control
+}
+
 #' Execute a GLM by IRLS
 #'
 #' See the header of `R/glm.R`.
@@ -288,8 +308,9 @@ glm_strategy = function(inputs) {
 execute_glm_strategy = function(inputs, chosen_strategy) {
   env2env(inputs, environment(), c(
     "conn", "fml", "fe", "yvar", "xvars", "weights", "intercept", "family",
-    "from_statement", "vcov_type_req", "verbose", "offset"
+    "from_statement", "vcov_type_req", "verbose", "offset", "glm_control"
   ))
+  row_id = glm_control[["row_id"]]
   fsql = glm_family_sql(family, conn)
   binomial = fsql[["binomial"]]
   pw = if (is.null(weights)) "1.0" else weights
@@ -380,6 +401,19 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
     }
   }
 
+  # Auxiliary columns must not alter which rows the model retains. Check
+  # the key only after dropping incomplete, zero-weight and perfect-fit rows.
+  if (!is.null(row_id)) {
+    key = row_id
+    valid = sql_not_nan(conn, from_statement, row_id)
+    if (length(valid)) key = paste("CASE WHEN", valid, "THEN", key, "END")
+    checks = c(dialect_count(conn, alias = "n"), dialect_count(conn, key, distinct = TRUE, alias = "n_keys"))
+    counts = db_query(conn, paste("SELECT", paste(checks, collapse = ", "), from_statement))
+    if (counts[["n_keys"]] != counts[["n"]]) {
+      stop("`glm_control$row_id` must be nonmissing and unique on the estimation sample.", call. = FALSE)
+    }
+  }
+
   # Each step is a linear model on the working columns
   step = new.env()
   env2env(inputs, step)
@@ -406,6 +440,13 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
     key_joins = sprintf("LEFT JOIN %1$s dbreg_l%2$d ON t.%3$s = dbreg_l%2$d.dbreg_key", key, k, fe)
     level_idx = sprintf("dbreg_l%d.dbreg_idx", k)
     idx_select = sprintf("%s AS dbreg_fes_i%d", level_idx, k)
+  }
+
+  # The final keyed output reads the original estimation rows. Keep
+  # their level joins separate from those of any working table.
+  if (!is.null(row_id)) {
+    output_idx = level_idx
+    output_joins = key_joins
   }
 
   # The state of the iterations: eta = x'b + c + offset + the FE values, the
@@ -439,14 +480,14 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
   }
   state_tables = function(state) unique(vapply(state[["terms"]], `[[`, character(1), "table"))
   # The linear predictor of a state
-  state_eta = function(state) {
-    ts = terms_sql(state[["terms"]], level_idx)
+  state_eta = function(state, idx = level_idx, joins = key_joins) {
+    ts = terms_sql(state[["terms"]], idx)
     list(
       eta = sql_linear_predictor(
         c(x_sql, ts[["values"]], offset),
         c(state[["b"]], rep(1, length(ts[["values"]]) + length(offset))), state[["c"]]
       ),
-      joins = c(key_joins, ts[["joins"]]),
+      joins = c(joins, ts[["joins"]]),
       select = idx_select,
       tables = state_tables(state)
     )
@@ -719,7 +760,7 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
   est = uncenter_fit(coef_state, vcov_mat, x_center, "dbreg_z")
   est[["vcov"]] = fix_multiway_vcov(est[["vcov"]])
 
-  list(
+  result = list(
     coeftable = gen_coeftable(est[["coef"]], est[["vcov"]], df_res, family),
     vcov = est[["vcov"]],
     fml = fml,
@@ -742,4 +783,17 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
     fe_values = fe_values,
     factor_levels = design[["factor_levels"]]
   )
+  if (!is.null(row_id)) {
+    # Materialize the accepted state before its solver tables are released.
+    lp = state_eta(old, output_idx, output_joins)
+    sql = paste(
+      paste0("SELECT t.", row_id, " AS row_id, ", lp[["eta"]], " AS eta"),
+      "FROM (SELECT *", from_statement, ") t", paste(lp[["joins"]], collapse = " ")
+    )
+    tb = dialect_temp_name(conn, basename(tempfile("dbreg_fitted_")))
+    dialect_create_temp_table(conn, conn, tb, sql)
+    inputs[["pending_table"]] = tb
+    result[["fitted_table"]] = tb
+  }
+  result
 }

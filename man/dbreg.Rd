@@ -23,6 +23,7 @@ dbreg(
   verbose = getOption("dbreg.verbose", FALSE),
   family = "gaussian",
   offset = NULL,
+  glm_control = NULL,
   ...
 )
 }
@@ -161,6 +162,14 @@ coefficient fixed at 1: a column name, or a one-sided formula of the
 column or of \code{log()}, \code{exp()} or \code{sqrt()} of it (e.g. \code{~log(exposure)}).
 For linear models, the outcome less the offset is regressed on the
 regressors. \code{predict()} adds it back from \code{newdata}.}
+
+\item{glm_control}{Optional named list for GLMs. Set \code{row_id} to a
+column name to keep a session temporary table of the fitted rows.
+Keys must be nonmissing and unique on the estimation sample. The
+returned \code{fitted_table} names the table, with columns \code{row_id} and
+\code{eta} (link predictor including fixed effects and offset). Supply
+an open \code{conn} that supports session temporary tables and remove
+the table with \code{DBI::dbRemoveTable(conn, fit$fitted_table)} when done.}
 
 \item{...}{Additional arguments. Currently ignored, except to handle
 superseded arguments for backwards compatibility.}

@@ -147,6 +147,12 @@ dialect_temp_tables_hold_rows = function(conn) {
   dialect_backend(conn) != "spark" || dialect_spark_temp_tables(conn)
 }
 
+# SQLite defaults to 2,000 columns per result. Leave wide projections
+# on the separate absorption query rather than probing the connection.
+dialect_projection_limit = function(backend) {
+  if (dialect_backend(backend) == "sqlite") 2000L else Inf
+}
+
 #' @rdname dialect-capabilities
 dialect_inlines_projections = function(backend) {
   dialect_backend(backend) == "duckdb"

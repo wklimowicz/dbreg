@@ -166,7 +166,7 @@ execute_demean_strategy = function(inputs) {
 
   S = cross_moments(demean_df, xvar_names, yvar, intercept = FALSE)
   # Regressors absorbed by the fixed effects, demeaned to noise
-  absorbed = absorbed_regressors(inputs, frame, xvars_sql, xvar_names, diag(S))
+  absorbed = absorbed_regressors(inputs, frame, xvars_sql, xvar_names, diag(S), demean_df)
   if (length(absorbed) == length(xvar_names)) {
     stop("[dbreg] All regressors are absorbed by the fixed effects: ", paste(absorbed, collapse = ", "), ".", call. = FALSE)
   }

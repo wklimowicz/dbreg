@@ -71,17 +71,24 @@ build_base_frame = function(inputs, x_sql, x_names) {
 #' @inheritParams build_base_frame
 #' @param frame Demeaned frame (its `ap_tol`; see [build_demean_frame()]).
 #' @param ss Demeaned sums of squares, named by `x_names`.
+#' @param moments The aggregate row used to build the demeaned cross-products.
 #' @return Names of the absorbed regressors.
 #' @keywords internal
-absorbed_regressors = function(inputs, frame, x_sql, x_names, ss) {
-  base = build_base_frame(inputs, x_sql, x_names)
-  w = if (is.null(base[["weights_expr"]])) "1.0" else base[["weights_expr"]]
-  x = dialect_cast_double(inputs[["conn"]], x_names)
-  sql = paste0(
-    base[["cte_sql"]], "\nSELECT SUM(", w, ") AS sum_w, ",
-    paste(sprintf("SUM(%s * %s * %s) AS ss%d", w, x, x, seq_along(x)), collapse = ", "), " FROM base"
-  )
-  raw = as.numeric(db_query(inputs[["conn"]], sql)[1, ])
+absorbed_regressors = function(inputs, frame, x_sql, x_names, ss, moments = NULL) {
+  cols = frame[["absorption_cols"]][x_names]
+  if (is.null(cols) || is.null(moments)) {
+    base = build_base_frame(inputs, x_sql, x_names)
+    w = if (is.null(base[["weights_expr"]])) "1.0" else base[["weights_expr"]]
+    x = dialect_cast_double(inputs[["conn"]], x_names)
+    sql = paste0(
+      base[["cte_sql"]], "\nSELECT SUM(", w, ") AS sum_w, ",
+      paste(sprintf("SUM(%s * %s * %s) AS ss%d", w, x, x, seq_along(x)), collapse = ", "), " FROM base"
+    )
+    raw = as.numeric(db_query(inputs[["conn"]], sql)[1, ])
+  } else {
+    weight = if ("sum_w" %in% names(moments)) "sum_w" else "w_total"
+    raw = as.numeric(moments[1L, c(weight, cols), drop = FALSE])
+  }
   noise = (1e6 * .Machine[["double.eps"]])^2 * raw[-1] + raw[1] * (10 * frame[["ap_tol"]])^2
   x_names[which(ss[x_names] <= noise)]
 }

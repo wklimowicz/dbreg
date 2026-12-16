@@ -193,7 +193,14 @@ build_fe_solver_frame = function(inputs, x_sql, x_names, tag = "dbreg", max_coll
     packed = dialect_batch_fe(conn, length(fe)) &&
       fe_can_batch_pairs(G, max_collect) && fe_can_pack(G, nv)
     if (packed) {
-      block = fe_read_blocks(conn, base, ic, G, big, others, offset, sums, j, collect_cap)
+      block = NULL
+      if (!is.null(inputs[["fe_groups"]])) {
+        block = fe_group_blocks(conn, base, inputs[["fe_groups"]], sums, j, collect_cap)
+        if (is.null(block)) inputs[["fe_groups"]] = NULL
+      }
+      if (is.null(block)) {
+        block = fe_read_blocks(conn, base, ic, G, big, others, offset, sums, j, collect_cap)
+      }
       N1 = block[["N1"]]
       s1 = block[["s"]]
       n1 = block[["n1"]]
@@ -788,13 +795,6 @@ fe_read_blocks = function(conn, base, ic, G, big, others, offset, sums, j, colle
   m = sum(G[others])
   sql = dialect_fe_blocks(base, ic, big, others, offset, m, sums)
   z = dbGetQuery(conn, sql[1L])
-  cols = c("n", "cnt", paste0("s", j))
-  v = matrix(0, sum(G), length(cols))
-  v[as.integer(z[["a"]]), ] = as.matrix(as.data.frame(lapply(z[cols], as.numeric)))
-  small = seq_len(m)
-  large = m + seq_len(G[big])
-  n1 = v[large, 1L]
-  n1[n1 == 0] = 1
   pairs = dbGetQuery(conn, sql[2L])
   collect_cap(nrow(pairs))
   code = as.integer(pairs[["code"]]) - 1L
@@ -803,10 +803,22 @@ fe_read_blocks = function(conn, base, ic, G, big, others, offset, sums, j, colle
   n = as.numeric(pairs[["n"]])
   wide = a > m
   O = Matrix::sparseMatrix(i = a[!wide], j = b[!wide], x = n[!wide], dims = c(m, m))
+  N1 = fe_sparse_cross(list(bi = a[wide] - m, idx = b[wide], n = n[wide]), G[big], m)
+  fe_level_blocks(z, j, N1, O)
+}
+
+fe_level_blocks = function(z, j, N1, O) {
+  m = ncol(N1)
+  cols = c("n", "cnt", paste0("s", j))
+  v = matrix(0, nrow(N1) + m, length(cols))
+  v[as.integer(z[["a"]]), ] = as.matrix(as.data.frame(lapply(z[cols], as.numeric)))
+  small = seq_len(m)
+  large = m + seq_len(nrow(N1))
+  n1 = v[large, 1L]
+  n1[n1 == 0] = 1
   list(
     n1 = n1, d = v[small, 1L], cnt = v[small, 2L], B = v[small, -(1:2), drop = FALSE],
-    s = v[large, -(1:2), drop = FALSE], O = O,
-    N1 = fe_sparse_cross(list(bi = a[wide] - m, idx = b[wide], n = n[wide]), G[big], m)
+    s = v[large, -(1:2), drop = FALSE], O = O, N1 = N1
   )
 }
 
@@ -843,4 +855,61 @@ fe_raw_sql = function(k) {
   c("COUNT(*) AS n_total", "SUM(CASE WHEN dbreg_fes_w > 0 THEN dbreg_fes_w END) AS w_total",
     sprintf("SUM(CASE WHEN dbreg_fes_w > 0 THEN dbreg_fes_w * %s * %s END) AS u%d",
             z[ix[, 1L]], z[ix[, 2L]], seq_len(nrow(ix))))
+}
+
+# A mixed-radix number made only from the generated level indices.
+# Stay well inside exact double precision for the divisions in R.
+fe_group_plan = function(G, max_collect, nv) {
+  if (length(G) < 3L || length(G) > 8L || any(G < 1) || prod(G) >= 2^49) return(NULL)
+  big = which.max(G)
+  ord = c(big, setdiff(seq_along(G), big))
+  dims = G[ord]
+  # Limit the result in rows and cells, and skip designs where the
+  # ordinary pair cross-tabulation is already small.
+  cap = floor(min(1e6, 8e6 / (3L + nv), max_collect, dims[1L] * sum(dims[-1L]) / 2))
+  if (cap < 1000 || cap <= sum(G)) return(NULL)
+  list(ord = ord, dims = dims, stride = c(1, cumprod(dims)[-length(G)]), cap = cap)
+}
+
+fe_group_blocks = function(conn, base, plan, sums, j, collect_cap) {
+  query = dialect_fe_groups(base, plan, sums, j)
+  z = dbGetQuery(conn, query)
+  fe_unpack_groups(z, plan, j, collect_cap)
+}
+
+# Nonnegative keys represent complete groups. Each negative key gives
+# the ordinary sums for one FE level. The latter include counts, so the
+# solver's absorbed-level check still uses the number of observations.
+fe_unpack_groups = function(z, plan, j, collect_cap) {
+  if (!nrow(z) || nrow(z) > plan[["cap"]]) return(NULL)
+  code = as.numeric(z[["a"]])
+  level = code < 0
+  if (!any(level) || all(level) || anyNA(z[["cnt"]][level])) return(NULL)
+  levels = z[level, , drop = FALSE]
+  levels[["a"]] = -code[level]
+  w = as.numeric(z[["n"]][!level])
+  code = code[!level]
+  dims = plan[["dims"]]
+  if (any(code >= prod(dims)) || any(!is.finite(w)) || any(w <= 0)) return(NULL)
+  ids = lapply(seq_along(dims), function(i) {
+    pos = floor(code / plan[["stride"]][i])
+    as.integer(1 + pos - dims[i] * floor(pos / dims[i]))
+  })
+  # sparseMatrix sums duplicate indices. Process one pair at a time
+  # to avoid expanding every group to all of its pairs in memory.
+  rest = seq_along(dims)[-1L]
+  N1 = do.call(cbind, lapply(rest, function(i) {
+    Matrix::sparseMatrix(i = ids[[1L]], j = ids[[i]], x = w, dims = dims[c(1L, i)])
+  }))
+  m = ncol(N1)
+  off = c(0, cumsum(dims[-1L]))
+  O = Matrix::sparseMatrix(i = integer(), j = integer(), x = numeric(), dims = c(m, m))
+  for (pair in utils::combn(rest, 2L, simplify = FALSE)) {
+    a = pair[1L]
+    b = pair[2L]
+    O = O + Matrix::sparseMatrix(i = ids[[a]] + off[a - 1L], j = ids[[b]] + off[b - 1L],
+                                  x = w, dims = c(m, m))
+  }
+  collect_cap(length(N1@x) + length(O@x))
+  fe_level_blocks(levels, j, N1, O)
 }

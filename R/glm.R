@@ -253,6 +253,10 @@ glm_temp_tables = function(conn) {
 glm_drop_perfect_fit = function(conn, fe, yvar, from_statement, binomial, create) {
   backend = detect_backend(conn)
   perfect = paste0("MAX(", yvar, ") <= 0", if (binomial) paste0(" OR MIN(", yvar, ") >= 1"))
+  # If there is any perfect level, preserve the order and repeat
+  # checks of the ordinary removal loop (one drop can expose another).
+  if (dialect_batch_fe(conn, length(fe)) &&
+      !dialect_has_perfect_level(conn, fe, from_statement, perfect)) return(from_statement)
   repeat {
     before = from_statement
     for (f in fe) {
@@ -420,6 +424,7 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
       fe_can_batch_pairs(counts, fe_opts[["max_collect"]])
     reuse = inline || (bounded && detect_backend(conn) == "duckdb")
     step[["inline_fe"]] = inline
+    if (inline) step[["fe_groups"]] = fe_group_plan(counts, fe_opts[["max_collect"]], length(x_names) + 1L)
     if (reuse) {
       ids = c(fe, inputs[["cluster_var"]])
       extra = setdiff(c(yvar, xvars, weights, inputs[["offset_col"]]), ids)
@@ -548,6 +553,10 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
         )
         items = c(items, means, fe_raw_sql(1L + length(x_names)))
       }
+      groups = step[["fe_groups"]]
+      if (is.null(indexed) && !is.null(groups)) {
+        items = c(items, dialect_fe_estimate(groups))
+      }
       query = paste0("SELECT ", paste(items, collapse = ", "), " FROM ", tb)
       info = db_query(conn, query)
       mu = if (reuse) as.numeric(info[1, paste0("m", 0:length(x_names)), drop = FALSE])
@@ -586,6 +595,14 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
   dev_old = glm_deviance(db_query(conn, paste0("SELECT ", paste(glm_deviance_terms, collapse = ", "), " ", working_from(list(eta = "1e-05")))))
   pass = evaluate(list(eta = glm_fill(fsql[["start"]], y = y_sql, w = pw), joins = key_joins, select = idx_select))
   if (reuse) {
+    # This estimate selects a plan only. The actual result is bounded
+    # and checked separately before any of its weights enter the solve.
+    groups = step[["fe_groups"]]
+    if (!is.null(groups)) {
+      est = as.numeric(pass[["info"]][["n_groups"]])
+      if (!is.finite(est) || est + sum(counts) > 0.9 * groups[["cap"]] ||
+          3 * est > as.numeric(pass[["info"]][["n_total"]])) step[["fe_groups"]] = NULL
+    }
     first_base = pass[["base"]]
     keys = sprintf("dbreg_fes_i%d", seq_along(fe))
     indexed = paste0("FROM (SELECT ", paste(c(source_cols, keys), collapse = ", "), " FROM ", first_base, ") dbreg_indexed")
@@ -737,15 +754,26 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
   fe_values = NULL
   if (length(fe)) {
     ks = vapply(old[["terms"]], `[[`, numeric(1), "k")
+    ordered = NULL
+    if (inline) {
+      ordered = dbGetQuery(conn, paste0("SELECT * FROM ", step[["fe_index"]][["table"]], " ORDER BY dbreg_dim, dbreg_idx"))
+    }
     fe_values = list(constant = old[["c"]], values = lapply(seq_along(fe), function(k) {
-      ts = terms_sql(old[["terms"]][ks == k], rep("l.dbreg_idx", length(fe)))
-      v = dbGetQuery(conn, paste0(
-        "SELECT l.dbreg_key, ", if (length(ts[["values"]])) paste(ts[["values"]], collapse = " + ") else "0", " AS dbreg_a FROM ",
-        key[k], " l ", paste(ts[["joins"]], collapse = " "), " ORDER BY l.dbreg_idx"
-      ))
-      lev = v[["dbreg_key"]]
-      value = as.numeric(v[["dbreg_a"]])
-      value[is.na(value)] = 0
+      if (!is.null(ordered)) {
+        take = ordered[["dbreg_dim"]] == k
+        lev = ordered[[paste0("dbreg_k", k)]][take]
+        value = old[["terms"]][[k]][["alpha"]]
+        stopifnot(length(lev) == length(value), all(as.numeric(ordered[["dbreg_idx"]][take]) == seq_along(value)))
+      } else {
+        ts = terms_sql(old[["terms"]][ks == k], rep("l.dbreg_idx", length(fe)))
+        v = dbGetQuery(conn, paste0(
+          "SELECT l.dbreg_key, ", if (length(ts[["values"]])) paste(ts[["values"]], collapse = " + ") else "0", " AS dbreg_a FROM ",
+          key[k], " l ", paste(ts[["joins"]], collapse = " "), " ORDER BY l.dbreg_idx"
+        ))
+        lev = v[["dbreg_key"]]
+        value = as.numeric(v[["dbreg_a"]])
+        value[is.na(value)] = 0
+      }
       out = data.frame(level = fe_level_key(lev), value = value)
       # (whether the levels are numbers, which keys newdata alike)
       attr(out, "numeric") = is.numeric(lev) || inherits(lev, "integer64")

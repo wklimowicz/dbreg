@@ -874,3 +874,39 @@ dialect_fe_values = function(x) {
   paste0("(SELECT pos + 1 AS dbreg_idx, ", fields, " FROM posexplode(from_json('[", text,
          "]', 'ARRAY<", type, ">')))")
 }
+
+dialect_has_perfect_level = function(conn, fe, from_statement, perfect) {
+  query = paste0(
+    "SELECT 1 FROM (SELECT * ", from_statement, ") t GROUP BY GROUPING SETS (",
+    paste0("(", fe, ")", collapse = ", "), ") HAVING ", perfect, " LIMIT 1"
+  )
+  nrow(dbGetQuery(conn, query)) > 0L
+}
+
+dialect_fe_code = function(plan) {
+  paste(sprintf("(CAST(dbreg_fes_i%d AS BIGINT) - 1) * %.0f", plan[["ord"]], plan[["stride"]]), collapse = " + ")
+}
+
+dialect_fe_estimate = function(plan) {
+  paste0("APPROX_COUNT_DISTINCT(", dialect_fe_code(plan), ") AS n_groups")
+}
+
+# Sum centered working values by the complete key, then by each level.
+# For complete keys only return the weight. Filter out singleton keys
+# and signal any omission with a NULL count on the affected levels.
+dialect_fe_groups = function(base, plan, sums, j) {
+  dims = plan[["dims"]]
+  off = c(sum(dims[-1L]), 0, cumsum(dims[-1L])[-(length(dims) - 1L)])
+  names = paste0("g", seq_along(dims))
+  decode = sprintf("((code DIV %.0f) %% %.0f + %.0f) AS %s", plan[["stride"]], dims, off + 1, names)
+  fields = sprintf("CASE WHEN GROUPING(code) = 1 THEN SUM(s%d) END AS s%d", j, j)
+  paste0(
+    "SELECT CASE WHEN GROUPING(code) = 0 THEN code ELSE -COALESCE(", paste(names, collapse = ", "), ") END AS a, ",
+    "SUM(n) AS n, CASE WHEN GROUPING(code) = 1 AND MIN(cnt) > 1 THEN SUM(cnt) END AS cnt, ",
+    paste(fields, collapse = ", "), " FROM (SELECT *, ", paste(decode, collapse = ", "),
+    " FROM (SELECT ", dialect_fe_code(plan), " AS code, SUM(dbreg_fes_w) AS n, COUNT(*) AS cnt, ", sums,
+    " FROM ", base, " WHERE dbreg_fes_w > 0 GROUP BY 1) s) t GROUP BY GROUPING SETS ((code), ",
+    paste0("(", names, ")", collapse = ", "), ") HAVING GROUPING(code) = 1 OR SUM(cnt) > 1 LIMIT ",
+    sprintf("%.0f", plan[["cap"]] + 1)
+  )
+}

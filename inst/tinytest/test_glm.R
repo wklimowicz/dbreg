@@ -396,8 +396,15 @@ expect_identical(
 )
 
 ## Convergence ----
-op = options(dbreg.glm_max_iter = 1)
-expect_warning(dbreg(cnt ~ x1, data = dat, family = poisson), "did not converge", info = "non-convergence warning")
+op = options(dbreg.glm_max_iter = 1, dbreg.glm_tol = 1e-14)
+expect_warning(fit <- dbreg(cnt ~ x1, data = dat, family = poisson), "did not converge", info = "non-convergence warning")
+expect_false(fit[["converged"]])
+expect_identical(fit[["stop_reason"]], "max_iter")
+# Convergence on the last permitted step still counts as convergence.
+options(dbreg.glm_tol = 1e3)
+fit = dbreg(cnt ~ x1, data = dat, family = poisson)
+expect_true(fit[["converged"]])
+expect_identical(fit[["stop_reason"]], "deviance_tolerance")
 options(op)
 for (bad in list(
   list(option = "dbreg.glm_max_iter", value = 0),
@@ -525,6 +532,8 @@ expect_stdout(print(fit), "observations were removed because of perfect fit", in
 expect_message(dbreg(cnt ~ x1 + x2 | fe1, data = dat, family = poisson, verbose = TRUE), "removed because of perfect fit",
                info = "perfect-fit rows: verbose message")
 fit = dbreg(bin ~ x1 + x2 | fe2, data = dat, family = binomial)
+expect_equal(nobs(fit), sum(!dat$fe2 %in% 1:2))
+expect_false(fit[["at_bound"]])
 expect_equal(fit[["n_perfect_fit"]], sum(dat$fe2 %in% 1:2), info = "perfect-fit rows counted (binomial, all 0 or all 1)")
 fit = dbreg(cnt ~ x1 + x2 | fe2, data = dat, family = poisson)
 expect_equal(fit[["n_perfect_fit"]], 0, info = "no perfect fit, nothing counted")
@@ -536,13 +545,15 @@ expect_false(grepl("perfect fit", paste(capture.output(print(fit)), collapse = "
 sep = data.frame(x = 1:20, y = rep(0:1, each = 10), d = rep(c(0, 1), each = 10))
 expect_warning(dbreg(y ~ x, data = sep, family = binomial), "probabilities numerically 0 or 1", info = "separation: logit")
 expect_warning(dbreg(y ~ x, data = sep, family = binomial("probit")), "probabilities numerically 0 or 1", info = "separation: probit")
-expect_warning(dbreg(y ~ x, data = sep, family = binomial("cloglog")), "probabilities numerically 0 or 1", info = "separation: cloglog")
+expect_warning(fit <- dbreg(y ~ x, data = sep, family = binomial("cloglog")), "probabilities numerically 0 or 1", info = "separation: cloglog")
+expect_true(fit[["at_bound"]])
 set.seed(3)
 sep$cnt = ifelse(sep$d == 1, 0, rpois(20, 3))
 # (glm() stops while the rates are still about 1e-10; at this test's tight
 # tolerance, IRLS goes on until they reach the bound)
 op = options(dbreg.glm_max_iter = 100)
-expect_warning(dbreg(cnt ~ d, data = sep, family = poisson), "rates numerically 0", info = "separation: poisson")
+expect_warning(fit <- dbreg(cnt ~ d, data = sep, family = poisson), "rates numerically 0", info = "separation: poisson")
+expect_true(fit[["at_bound"]])
 options(op)
 # (no false alarm: no warning on a well-behaved fit, with or without FE)
 expect_silent(dbreg(bin ~ x1 + x2, data = dat, family = binomial))

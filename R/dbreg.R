@@ -129,6 +129,10 @@
 #'
 #' @return A list of class "dbreg" containing various slots, including a table
 #' of coefficients (which the associated `print` method will display).
+#' For GLMs, `converged` records whether the relative deviance criterion was
+#' met. `stop_reason` is `"deviance_tolerance"` or `"max_iter"`. A true
+#' `at_bound` records numerical saturation of a fitted mean. These values do
+#' not establish the existence of a finite maximum likelihood estimate.
 #'
 #' @section Acceleration Strategies:
 #'

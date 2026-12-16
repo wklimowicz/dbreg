@@ -657,7 +657,8 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
     ), call. = FALSE)
   }
   # (`dev` is the deviance of the accepted state, as glm() checks its mu)
-  if (isTRUE(attr(dev, "at_bound"))) {
+  at_bound = isTRUE(attr(dev, "at_bound"))
+  if (at_bound) {
     warning(sprintf(
       "[dbreg] Fitted %s numerically %s occurred: the outcome may be separated by the regressors or fixed effects, which dbreg does not detect or remove.",
       if (binomial) "probabilities" else "rates", if (binomial) "0 or 1" else "0"
@@ -737,6 +738,9 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
     family = family,
     deviance = dev,
     iterations = iter,
+    converged = converged,
+    stop_reason = if (converged) "deviance_tolerance" else "max_iter",
+    at_bound = at_bound,
     step_halvings = halvings,
     n_perfect_fit = n_perfect_fit,
     fe_values = fe_values,

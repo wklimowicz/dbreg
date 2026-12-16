@@ -550,7 +550,8 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
         frame = NULL
       }
       frame = tryCatch(
-        build_fe_solver_frame(step, x_sql, x_names, max_collect = fe_opts[["max_collect"]], base = pass[["base"]]),
+        build_fe_solver_frame(step, x_sql, x_names, max_collect = fe_opts[["max_collect"]],
+                              base = pass[["base"]], absorption = iter == 1L),
         error = fe_failed
       )
       frame_pass = pass
@@ -564,7 +565,7 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
     absorbed = character(0)
     if (iter == 1 && length(fe)) {
       # Regressors absorbed by the FE (judged on the working weights, those of S)
-      absorbed = absorbed_regressors(step, frame, x_sql, x_names, diag(S))
+      absorbed = absorbed_regressors(step, frame, x_sql, x_names, diag(S), m[["df"]])
       if (length(absorbed) && length(absorbed) == length(x_names)) {
         stop("[dbreg] All regressors are absorbed by the fixed effects: ", paste(absorbed, collapse = ", "), ".", call. = FALSE)
       }

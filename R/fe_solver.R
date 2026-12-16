@@ -78,6 +78,9 @@
 #'   step's linear predictor). It then needs `inputs[["fe_index"]]`, the
 #'   [fe_index()] of the level tables its level numbers refer to. By default
 #'   both are built here from `from_statement`.
+#' @param absorption Include the total weight and raw weighted sums of
+#'   squares of X for [absorbed_regressors()]. GLMs need these only on
+#'   the first solve.
 #' @return The frame (see `R/frames.R`), whose `cleanup(keep)` drops the
 #'   temporary tables it created but `keep`, and `fe_values`: `mu` (the means
 #'   Z was centered at) and, for each FE in the order of `fe`, the `tables`
@@ -87,7 +90,8 @@
 #'   level number to give `dbreg_idx`;
 #'   `value_tables` lists these tables once each.
 #' @keywords internal
-build_fe_solver_frame = function(inputs, x_sql, x_names, tag = "dbreg", max_collect = Inf, base = NULL) {
+build_fe_solver_frame = function(inputs, x_sql, x_names, tag = "dbreg", max_collect = Inf,
+                                  base = NULL, absorption = TRUE) {
   env2env(
     inputs,
     environment(),
@@ -359,10 +363,27 @@ build_fe_solver_frame = function(inputs, x_sql, x_names, tag = "dbreg", max_coll
   joins = sprintf("LEFT JOIN %s %s ON %s = %s.dbreg_idx", tables, alias, fe_level_idx(paste0("b.", ic), offsets), alias)
   id_cols = unique(c(fe, cluster_var))
   id_cols = id_cols[!is.na(id_cols) & id_cols != ""]
+
+  # The first moments pass already scans the working rows and sums their
+  # weights. Include the raw diagonal of X'WX to measure absorption. Use
+  # the diagonal positions of the packed lower triangle of (y, X), so a
+  # solve that already has the full cross-products can supply them too.
+  raw_cols = raw_terms = NULL
+  # Packed (y, X) cross-products, row and FE counts, sum(w), sum(w*y).
+  width = nv * (nv + 1) / 2 + 3 + length(fe) + length(x_names)
+  if (absorption && length(x_names) && !isTRUE(inputs[["data_only"]]) &&
+      width <= dialect_projection_limit(backend)) {
+    raw_cols = stats::setNames(paste0("u", 1 + cumsum(nv:2L)), x_names)
+    raw_terms = sprintf(
+      "SUM(CASE WHEN dbreg_fes_w > 0 THEN dbreg_fes_w * %1$s * %1$s END) AS %2$s",
+      zc[-1L], raw_cols
+    )
+  }
   ok = TRUE
   list(
     cte_sql = paste0(
-      "WITH demeaned AS (\n  SELECT ", paste(c(sprintf("b.%s", id_cols), "b.dbreg_fes_w", tilde), collapse = ",\n    "),
+      "WITH demeaned AS (\n  SELECT ", paste(c(sprintf("b.%s", id_cols), "b.dbreg_fes_w",
+                                   if (length(raw_cols)) paste0("b.", zc[-1L]), tilde), collapse = ",\n    "),
       "\n  FROM ", base, " b\n  ", paste(joins, collapse = "\n  "), "\n)"
     ),
     cte_name = "demeaned",
@@ -373,9 +394,10 @@ build_fe_solver_frame = function(inputs, x_sql, x_names, tag = "dbreg", max_coll
     # (the levels of each FE: those of its level table, without missing values)
     prefix_terms = c(
       dialect_count(conn, alias = "n_total"),
-      sprintf("%.0f AS n_fe%d", G, seq_along(fe))
+      sprintf("%.0f AS n_fe%d", G, seq_along(fe)), raw_terms
     ),
     inline_demean = TRUE,
+    absorption_cols = raw_cols,
     ap_tol = 0, # (no AP: only rounding noise left, see absorbed_regressors())
     cleanup = cleanup,
     fe_values = list(mu = mu, tables = tables, offsets = offsets, value_tables = unique(tables))

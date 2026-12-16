@@ -4,7 +4,7 @@
 \alias{absorbed_regressors}
 \title{Regressors absorbed by the fixed effects}
 \usage{
-absorbed_regressors(inputs, frame, x_sql, x_names, ss)
+absorbed_regressors(inputs, frame, x_sql, x_names, ss, moments = NULL)
 }
 \arguments{
 \item{inputs}{Inputs environment.}
@@ -14,6 +14,8 @@ absorbed_regressors(inputs, frame, x_sql, x_names, ss)
 \item{x_sql, x_names}{SQL expressions and column names for the regressors.}
 
 \item{ss}{Demeaned sums of squares, named by \code{x_names}.}
+
+\item{moments}{The aggregate row used to build the demeaned cross-products.}
 }
 \value{
 Names of the absorbed regressors.

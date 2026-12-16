@@ -34,6 +34,8 @@ _This NEWS file is best viewed on our [website](https://grantmcdermott.com/dbreg
 
 ### Performance
 
+- Direct fixed-effect fits check for absorbed regressors in the first
+  moments query, saving a scan of the input rows.
 - Faster auto strategy selection off DuckDB. Athena/Presto/Trino and Spark
   now estimate the compression ratio from one approximate (HyperLogLog)
   scan, as DuckDB already did, instead of an exact `SELECT DISTINCT` over the

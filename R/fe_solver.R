@@ -20,8 +20,9 @@
 #
 # with s and B the sums of w z within the levels of FE 1 and of the others.
 # Only the reduced system, over the levels of the other FE, is solved in R.
-# The sums of FE 1 (one row per level, often millions) stay in the database,
-# and so does a1, computed there from a2.
+# The sums of FE 1 (one row per level, often millions) usually stay in the
+# database. When the pair count and upload size are bounded on a SQL
+# warehouse, both back-substitutions can use the sparse blocks already in R.
 #
 # S is sparse, symmetric and positive semi-definite. It is singular: in each
 # connected component, a constant can move between FE 1 and any other FE.
@@ -63,7 +64,7 @@
 #' identifiers, `dbreg_fes_w` and `<var>_tilde` columns, read from temporary tables
 #' that `cleanup()` drops.
 #'
-#' The levels of each FE are numbered once, in a table (`dbreg_key`,
+#' The levels of each FE are numbered once, in a lookup (`dbreg_key`,
 #' `dbreg_idx`) per FE (see [fe_key_sql()]), and each row carries its level
 #' numbers (`dbreg_fes_i1`, ...), so the sums and crosstabs below group by
 #' integers without joins.
@@ -122,11 +123,11 @@ build_fe_solver_frame = function(inputs, x_sql, x_names, tag = "dbreg", max_coll
     stop("build_fe_solver_frame(): `base` needs inputs[[\"fe_index\"]].", call. = FALSE)
   }
   if (is.null(base)) {
-    index = fe_index(conn, vapply(seq_along(fe), function(k) {
-      tb = tmp(sprintf("key%d", k))
-      dialect_create_temp_table(backend, conn, tb, fe_key_sql(fe[k], from_statement))
+    index = fe_build_index(conn, fe, from_statement, function(sql) {
+      tb = tmp(paste0("key", length(created[["tables"]]) + 1L))
+      dialect_create_temp_table(backend, conn, tb, sql)
       tb
-    }, character(1)))
+    })
     base = tmp("base")
     key = sprintf("dbreg_k%d", seq_along(fe))
     dialect_create_temp_table(backend, conn, base, paste0(
@@ -166,12 +167,9 @@ build_fe_solver_frame = function(inputs, x_sql, x_names, tag = "dbreg", max_coll
         " FROM ", base, " WHERE dbreg_fes_w > 0 GROUP BY ", ic[k]
       )
     }
-    # Keep the largest FE's summaries for the SQL backsolve; R reads the
-    # other FEs' summaries once.
+    # Eliminate the largest FE. Offsets index the remaining levels.
     big = which.max(G)
     others = setdiff(seq_along(fe), big)
-    lv = tmp(sprintf("lev%d", big))
-    dialect_create_temp_table(backend, conn, lv, level_sql(big))
     offset = c(0, cumsum(G[others]))[seq_along(others)]
     gidx = function(o, alias) sprintf("(%s.%s + %.0f)", alias, ic[others[o]], offset[o])
     num = function(df) as.data.frame(lapply(df, as.numeric)) # (BIGINT may come back as integer64)
@@ -188,83 +186,91 @@ build_fe_solver_frame = function(inputs, x_sql, x_names, tag = "dbreg", max_coll
       }
     }
     collect_cap(G[big] * length(others))
-    # Columns `cols` of the level summaries of FE k, one row per level (0 for
-    # levels without weight, which have no row). The largest FE's are read
-    # from its temp table, and only its weights (often millions of levels);
-    # the others' are aggregated directly
-    per_level = function(k, cols) {
-      sql = if (k == big) {
-        paste0("SELECT idx, ", paste(cols, collapse = ", "), " FROM ", lv)
-      } else {
-        level_sql(k)
+    packed = dialect_batch_fe(conn, length(fe)) &&
+      fe_can_batch_pairs(G, max_collect) && fe_can_pack(G, nv)
+    if (packed) {
+      block = fe_read_blocks(conn, base, ic, G, big, others, offset, sums, j, collect_cap)
+      N1 = block[["N1"]]
+      s1 = block[["s"]]
+      n1 = block[["n1"]]
+      d = block[["d"]]
+      m = length(d)
+      cnt = block[["cnt"]]
+      B = block[["B"]]
+      O = block[["O"]]
+      block = NULL
+      P = as.matrix(Matrix::crossprod(N1, s1 / n1))
+    } else {
+      lv = tmp(sprintf("lev%d", big))
+      dialect_create_temp_table(backend, conn, lv, level_sql(big))
+      # Columns `cols` of the level summaries of FE k, one row per level (0 for
+      # levels without weight, which have no row). The largest FE's are read
+      # from its temp table, and only its weights (often millions of levels);
+      # the others' are aggregated directly
+      per_level = function(k, cols) {
+        sql = if (k == big) {
+          paste0("SELECT idx, ", paste(cols, collapse = ", "), " FROM ", lv)
+        } else {
+          level_sql(k)
+        }
+        x = num(q(sql))
+        out = matrix(0, G[k], length(cols), dimnames = list(NULL, cols))
+        out[x[["idx"]], ] = as.matrix(x[cols])
+        out
       }
-      x = num(q(sql))
-      out = matrix(0, G[k], length(cols), dimnames = list(NULL, cols))
-      out[x[["idx"]], ] = as.matrix(x[cols])
-      out
-    }
-    oth = lapply(others, per_level, cols = c("n", "cnt", paste0("s", j)))
-    d = as.numeric(unlist(lapply(oth, function(x) x[, "n"])))
-    m = length(d)
-    vals = tmp(sprintf("v%d", big))
-    # (levels without weight have empty rows in N1, which the 1 leaves empty)
-    n1 = per_level(big, "n")[, 1]
-    n1[n1 == 0] = 1
-    cnt = as.numeric(unlist(lapply(oth, function(x) x[, "cnt"])))
-    B = do.call(rbind, lapply(oth, function(x) x[, paste0("s", j), drop = FALSE]))
+      oth = lapply(others, per_level, cols = c("n", "cnt", paste0("s", j)))
+      d = as.numeric(unlist(lapply(oth, function(x) x[, "n"])))
+      m = length(d)
+      # (levels without weight have empty rows in N1, which the 1 leaves empty)
+      n1 = per_level(big, "n")[, 1]
+      n1[n1 == 0] = 1
+      cnt = as.numeric(unlist(lapply(oth, function(x) x[, "cnt"])))
+      B = do.call(rbind, lapply(oth, function(x) x[, paste0("s", j), drop = FALSE]))
 
-    # Crosstab of FE 1 with the others (kept, for a1), read as a sparse N1
-    # (one SELECT per other FE, each reading base once: MySQL
-    # can't read a temp table twice in one query, see dialect_create_temp_union())
-    ct = tmp("ct")
-    dialect_create_temp_union(backend, conn, ct, vapply(seq_along(others), function(o) paste0(
-      "SELECT b.", ic[big], " AS bi, ", gidx(o, "b"), " AS idx, SUM(b.dbreg_fes_w) AS n FROM ", base, " b ",
-      "WHERE b.dbreg_fes_w > 0 GROUP BY b.", ic[big], ", b.", ic[others[o]]
-    ), character(1)))
-    n_collect = 0
-    if (is.finite(max_collect)) {
-      n_collect = as.numeric(q(paste0("SELECT COUNT(*) AS n FROM ", ct))[["n"]])
-      collect_cap(n_collect)
-    }
-    # (sorted by column, then row, in R: column pointers, no validity check)
-    nt = q(paste0("SELECT bi, idx, n FROM ", ct))
-    bi = as.integer(nt[["bi"]])
-    ci = as.integer(nt[["idx"]])
-    o = order(ci, bi, method = "radix")
-    N1 = Matrix::sparseMatrix(
-      i = bi[o], p = c(0L, cumsum(tabulate(ci, m))), x = as.numeric(nt[["n"]])[o],
-      dims = c(G[big], m), check = FALSE
-    )
-    nt = bi = ci = o = NULL
-
-    # Crosstabs among the other FE
-    O = Matrix::sparseMatrix(i = integer(0), j = integer(0), x = numeric(0), dims = c(m, m))
-    pairs = if (length(others) > 1) utils::combn(length(others), 2, simplify = FALSE) else list()
-    for (pr in pairs) {
-      a = pr[1]
-      b = pr[2]
-      pair_sql = paste0(
-        "SELECT ", gidx(a, "r"), " AS i, ", gidx(b, "r"), " AS j, SUM(r.dbreg_fes_w) AS n FROM ", base, " r ",
-        "WHERE r.dbreg_fes_w > 0 GROUP BY r.", ic[others[a]], ", r.", ic[others[b]]
-      )
-      # (counted first only when the product of the level counts, a bound on its
-      # rows, could exceed the cap; the rows read are what count against it)
-      if (is.finite(max_collect) && n_collect + G[others[a]] * G[others[b]] > max_collect) {
-        collect_cap(n_collect + as.numeric(q(paste0("SELECT COUNT(*) AS n FROM (", pair_sql, ") t"))[["n"]]))
+      # Crosstab of FE 1 with the others (kept, for a1), read as a sparse N1
+      # (one SELECT per other FE, each reading base once: MySQL
+      # can't read a temp table twice in one query, see dialect_create_temp_union())
+      ct = tmp("ct")
+      dialect_create_temp_union(backend, conn, ct, vapply(seq_along(others), function(o) paste0(
+        "SELECT b.", ic[big], " AS bi, ", gidx(o, "b"), " AS idx, SUM(b.dbreg_fes_w) AS n FROM ", base, " b ",
+        "WHERE b.dbreg_fes_w > 0 GROUP BY b.", ic[big], ", b.", ic[others[o]]
+      ), character(1)))
+      n_collect = 0
+      if (is.finite(max_collect)) {
+        n_collect = as.numeric(q(paste0("SELECT COUNT(*) AS n FROM ", ct))[["n"]])
+        collect_cap(n_collect)
       }
-      x = num(q(pair_sql))
-      n_collect = n_collect + nrow(x)
-      O = O + Matrix::sparseMatrix(i = x[["i"]], j = x[["j"]], x = x[["n"]], dims = c(m, m))
-    }
+      N1 = fe_sparse_cross(q(paste0("SELECT bi, idx, n FROM ", ct)), G[big], m)
 
-    # N1' D1^-1 s, in the database (0 for levels not in ct, without weight)
-    pq = num(q(paste0(
-      "SELECT c.idx, ", paste(sprintf("SUM(c.n * l.s%d / l.n) AS p%d", j, j), collapse = ", "),
-      " FROM ", ct, " c JOIN ", lv, " l ON c.bi = l.idx GROUP BY c.idx"
-    )))
-    P = matrix(0, m, nv)
-    P[pq[["idx"]], ] = as.matrix(pq[paste0("p", j)])
-    pq = NULL
+      # Crosstabs among the other FE
+      O = Matrix::sparseMatrix(i = integer(0), j = integer(0), x = numeric(0), dims = c(m, m))
+      pairs = if (length(others) > 1) utils::combn(length(others), 2, simplify = FALSE) else list()
+      for (pr in pairs) {
+        a = pr[1]
+        b = pr[2]
+        pair_sql = paste0(
+          "SELECT ", gidx(a, "r"), " AS i, ", gidx(b, "r"), " AS j, SUM(r.dbreg_fes_w) AS n FROM ", base, " r ",
+          "WHERE r.dbreg_fes_w > 0 GROUP BY r.", ic[others[a]], ", r.", ic[others[b]]
+        )
+        # (counted first only when the product of the level counts, a bound on its
+        # rows, could exceed the cap; the rows read are what count against it)
+        if (is.finite(max_collect) && n_collect + G[others[a]] * G[others[b]] > max_collect) {
+          collect_cap(n_collect + as.numeric(q(paste0("SELECT COUNT(*) AS n FROM (", pair_sql, ") t"))[["n"]]))
+        }
+        x = num(q(pair_sql))
+        n_collect = n_collect + nrow(x)
+        O = O + Matrix::sparseMatrix(i = x[["i"]], j = x[["j"]], x = x[["n"]], dims = c(m, m))
+      }
+
+      # N1' D1^-1 s, in the database (0 for levels not in ct, without weight)
+      pq = num(q(paste0(
+        "SELECT c.idx, ", paste(sprintf("SUM(c.n * l.s%d / l.n) AS p%d", j, j), collapse = ", "),
+        " FROM ", ct, " c JOIN ", lv, " l ON c.bi = l.idx GROUP BY c.idx"
+      )))
+      P = matrix(0, m, nv)
+      P[pq[["idx"]], ] = as.matrix(pq[paste0("p", j)])
+      pq = NULL
+    }
 
     # The reduced system S = diag(d) + O + O' - N1' D1^-1 N1 and its solve.
     #
@@ -298,7 +304,8 @@ build_fe_solver_frame = function(inputs, x_sql, x_names, tag = "dbreg", max_coll
     # The residual of the full system (references and absorbed levels
     # included): a check of the references and of the absorbed levels too
     sol[["residual"]] = max(sqrt(colSums((fe_apply_s(N1, n1, O, d, sol[["x"]]) - r)^2)) / scale)
-    N1 = O = NULL
+    if (!packed) N1 = NULL
+    O = NULL
     if (verbose) {
       message(sprintf(
         "[%s] Direct FE solver: %s (%s levels) eliminated, %s levels solved by %s, %d iterations, relative residual %.1e",
@@ -310,41 +317,55 @@ build_fe_solver_frame = function(inputs, x_sql, x_names, tag = "dbreg", max_coll
       fe_unsolved(sprintf("the reduced FE system was not solved (relative residual %.1e)", sol[["residual"]]))
     }
 
-    # FE values: a2 uploaded, a1 = D1^-1 (s - N1 a2) in the database
+    values = sol[["x"]]
+    if (packed) {
+      # The same back-substitution using the sparse crosstab already in R.
+      a1 = (s1 - as.matrix(N1 %*% values)) / n1
+      N1 = NULL
+      values = rbind(values, a1)
+    }
     gt = tmp("g")
-    dialect_write_temp_table(backend, conn, gt, stats::setNames(data.frame(seq_len(m), sol[["x"]]), c("dbreg_idx", sprintf("dbreg_g%d", j))))
-    if (!fe_values_stored(conn, gt, m)) {
+    data = stats::setNames(data.frame(seq_len(nrow(values)), values), c("dbreg_idx", sprintf("dbreg_g%d", j)))
+    dialect_write_temp_table(backend, conn, gt, data)
+    if (!fe_values_stored(conn, gt, nrow(values))) {
       fe_unsolved("the database did not store the solved FE values as sent (a driver that miswrites rows)")
     }
-    dialect_create_temp_table(backend, conn, vals, paste0(
-      "SELECT l.idx AS dbreg_idx, ",
-      paste(sprintf("(l.s%d - COALESCE(t.c%d, 0)) / l.n AS dbreg_g%d", j, j, j), collapse = ", "),
-      " FROM ", lv, " l LEFT JOIN (SELECT c.bi, ", paste(sprintf("SUM(c.n * g.dbreg_g%d) AS c%d", j, j), collapse = ", "),
-      " FROM ", ct, " c JOIN ", gt, " g ON c.idx = g.dbreg_idx GROUP BY c.bi) t ON l.idx = t.bi"
-    ))
-
-    # (the level sums and the crosstab are read no more: dropped now rather
-    # than with the frame, as the crosstab has about as many rows as the data)
-    for (tb in c(ct, lv)) dialect_drop_table(backend, conn, tb)
-    created[["tables"]] = setdiff(created[["tables"]], c(ct, lv))
-
-    # The tables of the FE values, in the order of `fe`, read at dbreg_idx = level
-    # number + offset. The other FE are read from gt, indexed over all of them;
-    # where a query can't read a temp table twice, a table per FE when there are
-    # several.
     offsets = numeric(length(fe))
-    tables = character(length(fe))
-    tables[big] = vals
-    for (o in seq_along(others)) {
-      if (length(others) == 1L || dialect_reopens_temp_table(backend)) {
-        tables[others[o]] = gt
-        offsets[others[o]] = offset[o]
-      } else {
-        tables[others[o]] = tmp(sprintf("v%d", others[o]))
-        dialect_create_temp_table(backend, conn, tables[others[o]], paste0(
-          "SELECT dbreg_idx - ", sprintf("%.0f", offset[o]), " AS dbreg_idx, ", paste(sprintf("dbreg_g%d", j), collapse = ", "), " FROM ", gt,
-          " WHERE dbreg_idx > ", sprintf("%.0f", offset[o]), " AND dbreg_idx <= ", sprintf("%.0f", offset[o] + G[others[o]])
-        ))
+    if (packed) {
+      offsets[c(big, others)] = c(m, offset)
+      tables = rep(gt, length(fe))
+    } else {
+      vals = tmp(sprintf("v%d", big))
+      dialect_create_temp_table(backend, conn, vals, paste0(
+        "SELECT l.idx AS dbreg_idx, ",
+        paste(sprintf("(l.s%d - COALESCE(t.c%d, 0)) / l.n AS dbreg_g%d", j, j, j), collapse = ", "),
+        " FROM ", lv, " l LEFT JOIN (SELECT c.bi, ", paste(sprintf("SUM(c.n * g.dbreg_g%d) AS c%d", j, j), collapse = ", "),
+        " FROM ", ct, " c JOIN ", gt, " g ON c.idx = g.dbreg_idx GROUP BY c.bi) t ON l.idx = t.bi"
+      ))
+
+      # (the level sums and the crosstab are read no more: dropped now rather
+      # than with the frame, as the crosstab has about as many rows as the data)
+      intermediates = c(ct, lv)
+      for (tb in intermediates) dialect_drop_table(backend, conn, tb)
+      created[["tables"]] = setdiff(created[["tables"]], intermediates)
+
+      # The tables of the FE values, in the order of `fe`, read at dbreg_idx = level
+      # number + offset. The other FE are read from gt, indexed over all of them;
+      # where a query can't read a temp table twice, a table per FE when there are
+      # several.
+      tables = character(length(fe))
+      tables[big] = vals
+      for (o in seq_along(others)) {
+        if (length(others) == 1L || dialect_reopens_temp_table(backend)) {
+          tables[others[o]] = gt
+          offsets[others[o]] = offset[o]
+        } else {
+          tables[others[o]] = tmp(sprintf("v%d", others[o]))
+          dialect_create_temp_table(backend, conn, tables[others[o]], paste0(
+            "SELECT dbreg_idx - ", sprintf("%.0f", offset[o]), " AS dbreg_idx, ", paste(sprintf("dbreg_g%d", j), collapse = ", "), " FROM ", gt,
+            " WHERE dbreg_idx > ", sprintf("%.0f", offset[o]), " AND dbreg_idx <= ", sprintf("%.0f", offset[o] + G[others[o]])
+          ))
+        }
       }
     }
   }
@@ -419,6 +440,19 @@ fe_index = function(conn, tables) {
     fe_unsolved("missing fixed effect values")
   }
   list(tables = tables, G = as.numeric(sizes[["g"]]))
+}
+
+# Keep the same typed (dbreg_key, dbreg_idx) lookup per effect, even
+# when they share a table. Only the table itself needs cleanup.
+fe_build_index = function(conn, fe, from_statement, create) {
+  if (dialect_batch_fe(conn, length(fe))) {
+    shared = dialect_fe_keys(fe, from_statement, create)
+    index = fe_index(conn, shared[["keys"]])
+    index[["table"]] = shared[["table"]]
+    return(index)
+  }
+  tables = vapply(seq_along(fe), function(k) create(fe_key_sql(fe[k], from_statement)), character(1))
+  fe_index(conn, tables)
 }
 
 #' Columns of the rows of a direct FE solve
@@ -685,4 +719,64 @@ fe_components = function(N1, O, m) {
     }
   }
   lab
+}
+
+# Sort by column and then row. Each (bi, idx) pair occurs at most once.
+fe_sparse_cross = function(nt, g, m) {
+  bi = as.integer(nt[["bi"]])
+  ci = as.integer(nt[["idx"]])
+  o = order(ci, bi, method = "radix")
+  Matrix::sparseMatrix(
+    i = bi[o], p = c(0L, cumsum(tabulate(ci, m))), x = as.numeric(nt[["n"]])[o],
+    dims = c(g, m), check = FALSE
+  )
+}
+
+# Avoid collecting all pairs at once when a dense design could
+# exceed the configured collection cap. An inconclusive upper bound
+# selects the original solver, which measures actual rows per block.
+fe_can_batch_pairs = function(G, max_collect) {
+  if (!is.finite(max_collect)) {
+    return(FALSE)
+  }
+  # The packed index (a - 1) * m + b must fit a SQL INT.
+  if (sum(G) * (sum(G) - max(G)) > .Machine[["integer.max"]]) return(FALSE)
+  pairs = utils::combn(as.numeric(G), 2L)
+  sum(pairs[1L, ] * pairs[2L, ]) <= max_collect
+}
+
+# Use the existing pair cap plus a conservative bound on the additional
+# upload. At most 25 bytes per number including its delimiter, plus room
+# for the row and SQL wrapper. The common JSON uploader chunks at 4 MiB.
+fe_can_pack = function(G, nv) {
+  all(G > 0) && sum(as.numeric(G)) * (28 * (nv + 1) + 3) + 4096 + 100 * nv < 4 * 1024^2
+}
+
+# With bounded FE dimensions, read two compact aggregate results. No raw
+# records. The small levels are numbered first. For each pair involving
+# the largest FE that level appears in column a, above m.
+fe_read_blocks = function(conn, base, ic, G, big, others, offset, sums, j, collect_cap) {
+  m = sum(G[others])
+  sql = dialect_fe_blocks(base, ic, big, others, offset, m, sums)
+  z = dbGetQuery(conn, sql[1L])
+  cols = c("n", "cnt", paste0("s", j))
+  v = matrix(0, sum(G), length(cols))
+  v[as.integer(z[["a"]]), ] = as.matrix(as.data.frame(lapply(z[cols], as.numeric)))
+  small = seq_len(m)
+  large = m + seq_len(G[big])
+  n1 = v[large, 1L]
+  n1[n1 == 0] = 1
+  pairs = dbGetQuery(conn, sql[2L])
+  collect_cap(nrow(pairs))
+  code = as.integer(pairs[["code"]]) - 1L
+  a = as.integer(code %/% m) + 1L
+  b = as.integer(code %% m) + 1L
+  n = as.numeric(pairs[["n"]])
+  wide = a > m
+  O = Matrix::sparseMatrix(i = a[!wide], j = b[!wide], x = n[!wide], dims = c(m, m))
+  list(
+    n1 = n1, d = v[small, 1L], cnt = v[small, 2L], B = v[small, -(1:2), drop = FALSE],
+    s = v[large, -(1:2), drop = FALSE], O = O,
+    N1 = fe_sparse_cross(list(bi = a[wide] - m, idx = b[wide], n = n[wide]), G[big], m)
+  )
 }

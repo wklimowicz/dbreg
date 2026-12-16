@@ -1,0 +1,33 @@
+# DuckDB can exercise the grouping-set queries without a SQL warehouse.
+# Its own solves continue to use separate tables.
+con = DBI::dbConnect(duckdb::duckdb())
+expect_false(dbreg:::dialect_batch_fe(con, 3L))
+expect_true(dbreg:::fe_can_batch_pairs(c(2, 3, 2), 16))
+expect_false(dbreg:::fe_can_batch_pairs(c(2, 3, 2), 15))
+expect_false(dbreg:::fe_can_pack(c(2, 1e6), 4))
+expect_false(dbreg:::fe_can_batch_pairs(c(50000, 50000), 1e11))
+
+x = data.frame(a = c(1, 1, 2, 1, 2), b = c(1, 1, 2, 2, 3), c = c(1, 1, 1, 2, 2),
+               dbreg_fes_w = c(1, 0.5, 3, 2, 0), z = 1:5, label = c("x", "y", "x", "y", NA))
+DBI::dbWriteTable(con, "base", x)
+create = function(sql) {
+  DBI::dbExecute(con, paste("CREATE TEMP TABLE keys AS", sql))
+  "keys"
+}
+shared = dbreg:::dialect_fe_keys(c("a", "label"), "FROM base", create)
+expect_error(dbreg:::fe_index(con, shared[["keys"]]), "missing fixed effect")
+keys = DBI::dbGetQuery(con, "SELECT * FROM keys ORDER BY dbreg_dim, dbreg_idx")
+expect_equal(keys[["dbreg_k1"]][1:2], c(1, 2))
+expect_equal(sort(keys[["dbreg_k2"]]), c("x", "y"))
+
+# The middle FE is largest. Its last level has zero weight.
+block = dbreg:::fe_read_blocks(con, "base", c("a", "b", "c"), c(2, 3, 2), 2, c(1, 3),
+                               c(0, 2), "SUM(dbreg_fes_w * z) AS s0", 0, function(n) stopifnot(n <= 16))
+expect_equal(block[["n1"]], c(1.5, 5, 1))
+expect_equal(c(block[["s"]]), c(2, 17, 0))
+expect_equal(block[["cnt"]], c(3, 1, 3, 1))
+expect_equal(c(block[["B"]]), c(10, 9, 11, 8))
+expected = rbind(c(1.5, 0, 1.5, 0), c(2, 3, 3, 2), c(0, 0, 0, 0))
+expect_equal(as.matrix(block[["N1"]]), expected)
+expect_equal(as.matrix(block[["O"]])[1:2, 3:4], rbind(c(1.5, 2), c(3, 0)))
+DBI::dbDisconnect(con, shutdown = TRUE)

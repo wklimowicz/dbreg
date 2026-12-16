@@ -399,7 +399,7 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
   if (length(fe)) {
     k = seq_along(fe)
     step[["fe_index"]] = tryCatch(
-      fe_index(conn, vapply(fe, function(f) tmp[["create"]](fe_key_sql(f, from_statement)), character(1))),
+      fe_build_index(conn, fe, from_statement, tmp[["create"]]),
       error = fe_failed
     )
     key = step[["fe_index"]][["tables"]]

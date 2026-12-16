@@ -808,3 +808,49 @@ dialect_drop_table = function(backend, conn, name) {
   }
   tryCatch(dbExecute(conn, sql), error = function(e) NULL)
 }
+
+# A native SQL warehouse can reuse one temporary table in multiple
+# branches. Limit the SQL expansion to at most 28 pairwise groups.
+dialect_batch_fe = function(conn, k) {
+  k >= 2L && k <= 8L && dialect_backend(conn) == "spark" && dialect_spark_temp_tables(conn)
+}
+
+# A separate column for each key preserves its type. GROUPING distinguishes
+# an original NULL from a placeholder added for another effect.
+dialect_fe_keys = function(fe, from_statement, create) {
+  k = seq_along(fe)
+  cols = sprintf("dbreg_k%d", k)
+  fields = paste(cols, collapse = ", ")
+  table = create(paste0(
+    "SELECT *, ROW_NUMBER() OVER (PARTITION BY dbreg_dim ORDER BY ", fields, ") AS dbreg_idx FROM (",
+    "SELECT CASE ", paste(sprintf("WHEN GROUPING(%s) = 0 THEN %d", cols, k), collapse = " "),
+    " END AS dbreg_dim, ", fields, " FROM (SELECT ", paste(fe, "AS", cols, collapse = ", "),
+    " ", from_statement, ") d GROUP BY GROUPING SETS (", paste0("(", cols, ")", collapse = ", "), ")) s"
+  ))
+  keys = sprintf("(SELECT %s AS dbreg_key, dbreg_idx FROM %s WHERE dbreg_dim = %d)", cols, table, k)
+  list(keys = keys, table = table)
+}
+
+# Two aggregate reads. A level of the eliminated effect has an index
+# above m and comes first in a pair. Other indices are already disjoint.
+dialect_fe_blocks = function(base, ic, big, others, offset, m, sums) {
+  cols = ic[c(big, others)]
+  idx = sprintf("(%s + %.0f)", cols, c(m, offset))
+  pick = function(x) paste0("COALESCE(", paste(x, collapse = ", "), ")")
+  by = function(sets) paste0(
+    " FROM ", base, " WHERE dbreg_fes_w > 0 GROUP BY GROUPING SETS (",
+    paste(sets, collapse = ", "), ")"
+  )
+  pair = utils::combn(cols, 2L)
+  levels = paste0(
+    "SELECT ", pick(idx), " AS a, ",
+    "SUM(dbreg_fes_w) AS n, COUNT(*) AS cnt, ", sums, by(sprintf("(%s)", cols))
+  )
+  # The second index is always in 1:m. Return one integer per pair.
+  cross = paste0(
+    "SELECT CAST((", pick(idx), " - 1) * ", sprintf("%.0f", m), " + ", pick(rev(idx)),
+    " AS INT) AS code, SUM(dbreg_fes_w) AS n",
+    by(sprintf("(%s, %s)", pair[1L, ], pair[2L, ]))
+  )
+  c(levels, cross)
+}

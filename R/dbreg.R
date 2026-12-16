@@ -124,6 +124,13 @@
 #'   console? Defaults to `FALSE`. This can be overridden for a single call
 #'   by supplying `verbose = TRUE`, or set globally via
 #'   `options(dbreg.verbose = TRUE)`.
+#' @param glm_control Optional named list for GLMs. Set `row_id` to a
+#'   column name to keep a session temporary table of the fitted rows.
+#'   Keys must be nonmissing and unique on the estimation sample. The
+#'   returned `fitted_table` names the table, with columns `row_id` and
+#'   `eta` (link predictor including fixed effects and offset). Supply
+#'   an open `conn` that supports session temporary tables and remove
+#'   the table with `DBI::dbRemoveTable(conn, fit$fitted_table)` when done.
 #' @param ... Additional arguments. Currently ignored, except to handle
 #'   superseded arguments for backwards compatibility.
 #'
@@ -401,6 +408,7 @@ dbreg = function(
   # (after the arguments of earlier versions, which positional calls keep)
   family = "gaussian",
   offset = NULL,
+  glm_control = NULL,
   ...
 ) {
 
@@ -414,6 +422,7 @@ dbreg = function(
   if (strategy == "within") strategy = "demean"  # alias
   family = glm_family(family) # NULL for OLS
   weights = parse_weights(weights)
+  glm_control = parse_glm_control(glm_control, family, conn)
   offset_parsed = parse_offset(offset)
   offset = offset_parsed[["var"]]
   offset_fun = offset_parsed[["fun"]]
@@ -436,7 +445,7 @@ dbreg = function(
     c(
       "fml", "conn", "table", "data", "path", "family", "weights", "offset", "offset_fun", "vcov_type_req",
       "cluster_var", "cluster_dims", "ssc", "strategy", "sql_only", "data_only", "compress_ratio",
-      "compress_nmax", "drop_missings", "verbose"
+      "compress_nmax", "drop_missings", "verbose", "glm_control"
     )
   )
   # Release any connection/registration we create, including on errors during
@@ -450,8 +459,14 @@ dbreg = function(
   if (!is.null(family)) {
     chosen_strategy = glm_strategy(inputs)
     # (evaluated first: it registers the display names finalize reads)
+    # Transfer ownership only once the complete fit can be returned.
+    on.exit(if (!is.null(inputs[["pending_table"]])) {
+      dialect_drop_table(detect_backend(conn), conn, inputs[["pending_table"]])
+    }, add = TRUE, after = FALSE)
     result = execute_glm_strategy(inputs, chosen_strategy)
-    return(finalize_dbreg_result(result, inputs, chosen_strategy))
+    result = finalize_dbreg_result(result, inputs, chosen_strategy)
+    inputs[["pending_table"]] = NULL
+    return(result)
   }
 
   # Choose strategy (mutates inputs[["is_balanced"]], inputs[["compression_ratio_est"]])
@@ -489,7 +504,7 @@ process_dbreg_inputs = function(inputs) {
     environment(),
     c(
       "fml", "conn", "table", "data", "path", "weights", "offset", "family", "cluster_var", "cluster_dims",
-      "compress_ratio", "drop_missings"
+      "compress_ratio", "drop_missings", "glm_control"
     )
   )
 
@@ -517,7 +532,7 @@ process_dbreg_inputs = function(inputs) {
   src = safe_source(
     conn,
     from_statement,
-    c(model_vars(fml_parsed[["fml"]]), weights, cluster_var, offset),
+    c(model_vars(fml_parsed[["fml"]]), weights, cluster_var, offset, glm_control[["row_id"]]),
     project = !is.null(family) || !is.null(offset)
   )
   from_statement = src[["from_statement"]]
@@ -528,6 +543,7 @@ process_dbreg_inputs = function(inputs) {
   offset = src[["to_safe"]](offset)
   cluster_var = src[["to_safe"]](cluster_var)
   cluster_dims = if (!is.null(cluster_dims)) lapply(cluster_dims, src[["to_safe"]])
+  glm_control[["row_id"]] = src[["to_safe"]](glm_control[["row_id"]])
   fml = fml_parsed[["fml"]]
   yvar = fml_parsed[["yvar"]]
   xvars = fml_parsed[["xvars"]]
@@ -576,7 +592,7 @@ process_dbreg_inputs = function(inputs) {
     c(
       "fml", "yvar", "xvars", "term_labels", "has_interactions", "intercept", "fe",
       "from_statement", "compress_ratio", "any_continuous", "is_balanced",
-      "weights", "offset", "offset_col", "cluster_var", "cluster_dims", "name_map", "source_map"
+      "weights", "offset", "offset_col", "cluster_var", "cluster_dims", "name_map", "source_map", "glm_control"
     )
   )
   invisible(inputs)

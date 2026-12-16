@@ -31,6 +31,7 @@ globalVariables(c(
   "fe",
   "fml",
   "from_statement",
+  "glm_control",
   "has_interactions",
   "instr_names",
   "instr_vars",

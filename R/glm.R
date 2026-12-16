@@ -15,8 +15,9 @@
 # read them from the tables the direct solver (build_fe_solver_frame()) leaves
 # for every column (those of z less those of X times b), by the level numbers
 # of the rows. eta is linear in the state, so step halving averages two
-# states. Each candidate state's rows are written once, with their deviance,
-# to the table the next direct solve starts from. The iterations, convergence
+# states. Usually each candidate is written to a table. On the bounded
+# warehouse path a single indexed table supplies the inputs to each
+# candidate and only its aggregates are read. The iterations, convergence
 # on the deviance and step halving follow fixest::feglm().
 #
 # Variance: the last step's bread is (X'WX)^-1 (the expected information, as
@@ -385,7 +386,15 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
   env2env(inputs, step)
   step[["yvar"]] = "dbreg_z"
   step[["weights"]] = "dbreg_w"
-  working_from = function(lp) glm_working_from(from_statement, fsql, lp, y_sql, pw, offset)
+  # Retain the original model columns and indexed keys in the first
+  # working table. Later candidates read the keys from there. Each pass
+  # recomputes its own z and w, including after a rejected step.
+  inline = reuse = FALSE
+  indexed = extra = NULL
+  working_from = function(lp) {
+    src = if (isTRUE(lp[["indexed"]])) indexed else from_statement
+    glm_working_from(src, fsql, lp, y_sql, pw, offset)
+  }
   moments = function(frame) {
     sql = frame_moments_sql(frame, "dbreg_z", x_names, conn)
     df = db_query(conn, sql)
@@ -402,6 +411,21 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
       fe_build_index(conn, fe, from_statement, tmp[["create"]]),
       error = fe_failed
     )
+    counts = step[["fe_index"]][["G"]]
+    # Keep the extra level sums and the raw Gram matrix small. DuckDB
+    # materializes each working table. A warehouse can inline the solve.
+    bounded = length(fe) >= 2L && length(fe) <= 8L && length(x_names) <= 8L &&
+      fe_can_pack(counts, length(x_names) + 1L)
+    inline = bounded && dialect_batch_fe(conn, length(fe)) &&
+      fe_can_batch_pairs(counts, fe_opts[["max_collect"]])
+    reuse = inline || (bounded && detect_backend(conn) == "duckdb")
+    step[["inline_fe"]] = inline
+    if (reuse) {
+      ids = c(fe, inputs[["cluster_var"]])
+      extra = setdiff(c(yvar, xvars, weights, inputs[["offset_col"]]), ids)
+      source_cols = unique(c(extra, ids))
+      source_cols = source_cols[!is.na(source_cols) & nzchar(source_cols)]
+    }
     key = step[["fe_index"]][["tables"]]
     key_joins = sprintf("LEFT JOIN %1$s dbreg_l%2$d ON t.%3$s = dbreg_l%2$d.dbreg_key", key, k, fe)
     level_idx = sprintf("dbreg_l%d.dbreg_idx", k)
@@ -419,6 +443,11 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
   frame_state = function(frame, b) {
     fv = frame[["fe_values"]]
     terms = lapply(seq_along(fe), function(k) {
+      if (!is.null(fv[["inline_values"]])) {
+        # A candidate only needs one scalar per level after fitting b.
+        alpha = as.numeric(fv[["inline_values"]][[k]] %*% c(1, -b))
+        return(glm_scalar_term(alpha, k))
+      }
       list(k = k, table = fv[["tables"]][k], offset = fv[["offsets"]][k], cols = sprintf("dbreg_g%d", seq_along(fv[["mu"]]) - 1L), coef = c(1, -b))
     })
     list(b = b, c = fv[["mu"]][1] - sum(b * fv[["mu"]][-1]), terms = terms)
@@ -437,7 +466,10 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
       }, character(1))
     )
   }
-  state_tables = function(state) unique(vapply(state[["terms"]], `[[`, character(1), "table"))
+  state_tables = function(state) {
+    if (inline) return(character())
+    unique(vapply(state[["terms"]], "[[", character(1), "table"))
+  }
   # The linear predictor of a state
   state_eta = function(state) {
     ts = terms_sql(state[["terms"]], level_idx)
@@ -448,10 +480,12 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
       ),
       joins = c(key_joins, ts[["joins"]]),
       select = idx_select,
+      indexed = reuse,
       tables = state_tables(state)
     )
   }
   halfway = function(old, new) {
+    if (inline) return(glm_scalar_half(old, new))
     terms = c(
       lapply(old[["terms"]], function(tm) utils::modifyList(tm, list(coef = tm[["coef"]] / 2))),
       lapply(new[["terms"]], function(tm) utils::modifyList(tm, list(coef = tm[["coef"]] / 2)))
@@ -498,12 +532,27 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
   # the next step are summed with the deviance, in one query.
   evaluate = function(lp) {
     if (length(fe)) {
-      tb = tmp[["create"]](paste0(
-        "SELECT ", paste(c(fe_solver_base_select(step, x_sql, sprintf("dbreg_fes_i%d", seq_along(fe))), "dbreg_dev", "dbreg_over", "dbreg_at_bound"), collapse = ", "),
-        " ", working_from(lp)
-      ))
-      dev = glm_deviance(db_query(conn, paste0("SELECT ", paste(glm_deviance_terms, collapse = ", "), " FROM ", tb)))
-      return(list(lp = lp, base = tb, dev = dev))
+      cols = fe_solver_base_select(step, x_sql, sprintf("dbreg_fes_i%d", seq_along(fe)))
+      cols = c(if (is.null(indexed)) extra, cols, "dbreg_dev", "dbreg_over", "dbreg_at_bound")
+      work = paste("SELECT", paste(cols, collapse = ", "), working_from(lp))
+      derived = inline && !is.null(indexed)
+      tb = if (derived) paste0("(", work, ")") else tmp[["create"]](work)
+      # Combine the per-candidate deviance with the centering sums for
+      # its potential solve. Only the accepted candidate supplies means.
+      items = glm_deviance_terms
+      if (reuse) {
+        means = sprintf(
+          paste0("SUM(CASE WHEN dbreg_fes_w > 0 THEN dbreg_fes_w * dbreg_fes_z%1$d END) / ",
+                 "SUM(CASE WHEN dbreg_fes_w > 0 THEN dbreg_fes_w END) AS m%1$d"),
+          0:length(x_names)
+        )
+        items = c(items, means, fe_raw_sql(1L + length(x_names)))
+      }
+      query = paste0("SELECT ", paste(items, collapse = ", "), " FROM ", tb)
+      info = db_query(conn, query)
+      mu = if (reuse) as.numeric(info[1, paste0("m", 0:length(x_names)), drop = FALSE])
+      return(list(lp = lp, base = tb, dev = glm_deviance(info), mu = mu, info = info,
+                  query = query, derived = derived))
     }
     frame = no_fe_frame(lp)
     m = moments(frame)
@@ -516,7 +565,11 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
     frame[["prefix_terms"]] = c(frame[["prefix_terms"]], glm_deviance_terms)
     frame
   }
-  drop_pass = function(pass) if (!is.null(pass[["base"]])) tmp[["drop"]](pass[["base"]])
+  first_base = NULL
+  drop_pass = function(pass) {
+    tb = pass[["base"]]
+    if (!is.null(tb) && !identical(tb, first_base) && !pass[["derived"]]) tmp[["drop"]](tb)
+  }
   # Drops the held FE values that neither `state` nor the linear predictor
   # of a live pass reads (a table built from a source is read while it lives:
   # Spark's cached views)
@@ -532,6 +585,13 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
   old = list(b = 0, c = 1e-5, terms = list())
   dev_old = glm_deviance(db_query(conn, paste0("SELECT ", paste(glm_deviance_terms, collapse = ", "), " ", working_from(list(eta = "1e-05")))))
   pass = evaluate(list(eta = glm_fill(fsql[["start"]], y = y_sql, w = pw), joins = key_joins, select = idx_select))
+  if (reuse) {
+    first_base = pass[["base"]]
+    keys = sprintf("dbreg_fes_i%d", seq_along(fe))
+    indexed = paste0("FROM (SELECT ", paste(c(source_cols, keys), collapse = ", "), " FROM ", first_base, ") dbreg_indexed")
+    level_idx = paste0("t.", keys)
+    key_joins = idx_select = character()
+  }
   frame_pass = NULL
   dropped = character(0)
   x_center = NULL
@@ -549,12 +609,14 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
         drop_pass(frame_pass)
         frame = NULL
       }
+      step[["fe_means"]] = pass[["mu"]]
       frame = tryCatch(
         build_fe_solver_frame(step, x_sql, x_names, max_collect = fe_opts[["max_collect"]], base = pass[["base"]]),
         error = fe_failed
       )
       frame_pass = pass
-      m = moments(frame)
+      m = fe_projected_moments(pass, x_names, counts, frame)
+      if (is.null(m)) m = moments(frame)
     } else {
       frame = pass[["frame"]]
       m = pass[["m"]]
@@ -742,4 +804,19 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
     fe_values = fe_values,
     factor_levels = design[["factor_levels"]]
   )
+}
+
+# Each term stores the solved scalars. Halving acts on the same
+# positions, so it needs neither more joins nor temporary tables.
+glm_scalar_term = function(alpha, k) {
+  list(k = k, table = dialect_fe_values(matrix(alpha, ncol = 1L)), alpha = alpha,
+       offset = 0, cols = "dbreg_g0", coef = 1)
+}
+
+glm_scalar_half = function(old, new) {
+  terms = lapply(seq_along(new[["terms"]]), function(k) {
+    a = if (length(old[["terms"]])) old[["terms"]][[k]][["alpha"]] else 0
+    glm_scalar_term(a / 2 + new[["terms"]][[k]][["alpha"]] / 2, k)
+  })
+  list(b = (old[["b"]] + new[["b"]]) / 2, c = (old[["c"]] + new[["c"]]) / 2, terms = terms)
 }

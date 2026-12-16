@@ -139,12 +139,16 @@ build_fe_solver_frame = function(inputs, x_sql, x_names, tag = "dbreg", max_coll
   G = index[["G"]]
   zc = sprintf("dbreg_fes_z%d", j)
 
+  inline_values = correction = bound = NULL
   # Center Z at its weighted means, so that large constant offsets don't swamp
   # the residual scale of the solve (FE absorb constants: E is unchanged)
-  mu = as.numeric(q(paste0(
-    "SELECT ", paste(sprintf("SUM(dbreg_fes_w * %s) / SUM(dbreg_fes_w) AS m%d", zc, j), collapse = ", "),
-    " FROM ", base, " WHERE dbreg_fes_w > 0"
-  ))[1, ])
+  mu = inputs[["fe_means"]]
+  if (is.null(mu)) {
+    mu = as.numeric(q(paste0(
+      "SELECT ", paste(sprintf("SUM(dbreg_fes_w * %s) / SUM(dbreg_fes_w) AS m%d", zc, j), collapse = ", "),
+      " FROM ", base, " WHERE dbreg_fes_w > 0"
+    ))[1, ])
+  }
   zcm = sprintf("(%s - %.17g)", zc, mu)
 
   # One FE (GLMs): its values are the weighted means of Z by level, a1 = D1^-1 s
@@ -222,7 +226,13 @@ build_fe_solver_frame = function(inputs, x_sql, x_names, tag = "dbreg", max_coll
       d = as.numeric(unlist(lapply(oth, function(x) x[, "n"])))
       m = length(d)
       # (levels without weight have empty rows in N1, which the 1 leaves empty)
-      n1 = per_level(big, "n")[, 1]
+      if (is.null(inputs[["fe_means"]])) {
+        n1 = per_level(big, "n")[, 1]
+      } else {
+        large = per_level(big, c("n", paste0("s", j)))
+        n1 = large[, 1L]
+        s1 = large[, -1L, drop = FALSE]
+      }
       n1[n1 == 0] = 1
       cnt = as.numeric(unlist(lapply(oth, function(x) x[, "cnt"])))
       B = do.call(rbind, lapply(oth, function(x) x[, paste0("s", j), drop = FALSE]))
@@ -303,7 +313,8 @@ build_fe_solver_frame = function(inputs, x_sql, x_names, tag = "dbreg", max_coll
     sol = fe_solve_reduced(N1, n1, O, d, diagS, which(!ref & !absorbed), r, scale)
     # The residual of the full system (references and absorbed levels
     # included): a check of the references and of the absorbed levels too
-    sol[["residual"]] = max(sqrt(colSums((fe_apply_s(N1, n1, O, d, sol[["x"]]) - r)^2)) / scale)
+    error = fe_apply_s(N1, n1, O, d, sol[["x"]]) - r
+    sol[["residual"]] = max(sqrt(colSums(error^2)) / scale)
     if (!packed) N1 = NULL
     O = NULL
     if (verbose) {
@@ -317,6 +328,14 @@ build_fe_solver_frame = function(inputs, x_sql, x_names, tag = "dbreg", max_coll
       fe_unsolved(sprintf("the reduced FE system was not solved (relative residual %.1e)", sol[["residual"]]))
     }
 
+    if (!is.null(inputs[["fe_means"]])) {
+      # Eliminate FE 1 in the cross-product as in the solve. Subtract
+      # the residual term to allow for an approximate reduced solve.
+      x = sol[["x"]]
+      correction = crossprod(s1, s1 / n1) + crossprod(r, x) - crossprod(x, error)
+      bound = crossprod(abs(s1), abs(s1) / n1) + crossprod(abs(B) + abs(P), abs(x)) +
+        crossprod(abs(x), abs(error))
+    }
     values = sol[["x"]]
     if (packed) {
       # The same back-substitution using the sparse crosstab already in R.
@@ -324,17 +343,25 @@ build_fe_solver_frame = function(inputs, x_sql, x_names, tag = "dbreg", max_coll
       N1 = NULL
       values = rbind(values, a1)
     }
-    gt = tmp("g")
-    data = stats::setNames(data.frame(seq_len(nrow(values)), values), c("dbreg_idx", sprintf("dbreg_g%d", j)))
-    dialect_write_temp_table(backend, conn, gt, data)
-    if (!fe_values_stored(conn, gt, nrow(values))) {
-      fe_unsolved("the database did not store the solved FE values as sent (a driver that miswrites rows)")
-    }
     offsets = numeric(length(fe))
-    if (packed) {
-      offsets[c(big, others)] = c(m, offset)
-      tables = rep(gt, length(fe))
+    if (isTRUE(inputs[["inline_fe"]])) {
+      start = numeric(length(fe))
+      start[c(big, others)] = c(m, offset)
+      inline_values = lapply(seq_along(fe), function(k) values[start[k] + seq_len(G[k]), , drop = FALSE])
+      tables = vapply(inline_values, dialect_fe_values, character(1))
     } else {
+      gt = tmp("g")
+      data = stats::setNames(data.frame(seq_len(nrow(values)), values), c("dbreg_idx", sprintf("dbreg_g%d", j)))
+      dialect_write_temp_table(backend, conn, gt, data)
+      if (!fe_values_stored(conn, gt, nrow(values))) {
+        fe_unsolved("the database did not store the solved FE values as sent (a driver that miswrites rows)")
+      }
+      if (packed) {
+        offsets[c(big, others)] = c(m, offset)
+        tables = rep(gt, length(fe))
+      }
+    }
+    if (!packed) {
       vals = tmp(sprintf("v%d", big))
       dialect_create_temp_table(backend, conn, vals, paste0(
         "SELECT l.idx AS dbreg_idx, ",
@@ -399,7 +426,9 @@ build_fe_solver_frame = function(inputs, x_sql, x_names, tag = "dbreg", max_coll
     inline_demean = TRUE,
     ap_tol = 0, # (no AP: only rounding noise left, see absorbed_regressors())
     cleanup = cleanup,
-    fe_values = list(mu = mu, tables = tables, offsets = offsets, value_tables = unique(tables))
+    correction = correction, bound = bound,
+    fe_values = list(mu = mu, tables = tables, offsets = offsets, inline_values = inline_values,
+                     value_tables = if (is.null(inline_values)) unique(tables) else character())
   )
 }
 
@@ -779,4 +808,39 @@ fe_read_blocks = function(conn, base, ic, G, big, others, offset, sums, j, colle
     s = v[large, -(1:2), drop = FALSE], O = O,
     N1 = fe_sparse_cross(list(bi = a[wide] - m, idx = b[wide], n = n[wide]), G[big], m)
   )
+}
+
+# S = (Z - D A)' W (Z - D A), where Z is centered, D indicates levels.
+# D'WD A - D'WZ has small-block entries equal to the reduced residual.
+# Subtracting large projected terms can erase a small residual. On a
+# badly scaled or nearly singular augmented Gram matrix, use the original
+# row residual computation. Numerical guard, not a rigorous error bound.
+fe_projected_moments = function(pass, nm, counts, frame) {
+  correction = frame[["correction"]]
+  bound = frame[["bound"]]
+  info = pass[["info"]]
+  if (is.null(correction)) return(NULL)
+  k = length(nm) + 1L
+  raw = matrix(0, k, k)
+  raw[lower.tri(raw, diag = TRUE)] = as.numeric(info[1, paste0("u", seq_len(k * (k + 1L) / 2L)), drop = FALSE])
+  raw[upper.tri(raw)] = t(raw)[upper.tri(raw)]
+  mu = pass[["mu"]]
+  center = as.numeric(info[["w_total"]]) * tcrossprod(mu)
+  S = raw - center - (correction + t(correction)) / 2
+  scale = sqrt(diag(raw) + diag(center) + diag(bound))
+  if (any(!is.finite(S)) || any(!is.finite(scale)) || any(scale <= 0)) return(NULL)
+  std = S / tcrossprod(scale)
+  if (any(!is.finite(std)) || min(eigen(std, symmetric = TRUE, only.values = TRUE)[["values"]]) < 1e-3) return(NULL)
+  dimnames(S) = rep(list(c("dbreg_z", nm)), 2L)
+  ids = c(nm, "dbreg_z")
+  for (j in seq_along(counts)) info[[paste0("n_fe", j)]] = counts[j]
+  list(S = S[ids, ids, drop = FALSE], df = info, sql = pass[["query"]])
+}
+
+fe_raw_sql = function(k) {
+  z = paste0("dbreg_fes_z", seq_len(k) - 1L)
+  ix = which(lower.tri(matrix(0, k, k), diag = TRUE), arr.ind = TRUE)
+  c("COUNT(*) AS n_total", "SUM(CASE WHEN dbreg_fes_w > 0 THEN dbreg_fes_w END) AS w_total",
+    sprintf("SUM(CASE WHEN dbreg_fes_w > 0 THEN dbreg_fes_w * %s * %s END) AS u%d",
+            z[ix[, 1L]], z[ix[, 2L]], seq_len(nrow(ix))))
 }

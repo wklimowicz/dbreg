@@ -854,3 +854,23 @@ dialect_fe_blocks = function(base, ic, big, others, offset, m, sums) {
   )
   c(levels, cross)
 }
+
+# Databricks only. Numerical values are produced by the solver and are
+# encoded as round-trippable doubles. One query per consumer references
+# each effect once, so the largest payload appears once per SQL statement.
+dialect_fe_values = function(x) {
+  stopifnot(nrow(x) > 0, ncol(x) > 0, all(is.finite(x)))
+  j = seq_len(ncol(x)) - 1L
+  if (ncol(x) == 1L) {
+    fields = "col AS dbreg_g0"
+    text = paste(sprintf("%.17g", x[, 1L]), collapse = ",")
+    type = "DOUBLE"
+  } else {
+    fields = paste(sprintf("col[%d] AS dbreg_g%d", j, j), collapse = ", ")
+    rows = do.call(paste, c(lapply(seq_len(ncol(x)), function(i) sprintf("%.17g", x[, i])), list(sep = ",")))
+    text = paste0("[", rows, "]", collapse = ",")
+    type = "ARRAY<DOUBLE>"
+  }
+  paste0("(SELECT pos + 1 AS dbreg_idx, ", fields, " FROM posexplode(from_json('[", text,
+         "]', 'ARRAY<", type, ">')))")
+}

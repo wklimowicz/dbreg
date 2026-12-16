@@ -45,6 +45,8 @@ _This NEWS file is best viewed on our [website](https://grantmcdermott.com/dbreg
 
 ### Bug fixes
 
+- Binomial GLMs with a complementary log-log link now evaluate deviance
+  in the tails without clipping the loss at the working probability bounds.
 - Degrees of freedom now match **fixest** defaults throughout (#117, #127):
   - Clustered p-values and confidence intervals use G - 1 degrees of freedom
     (the smallest G with multiway clustering), not the residual df. With few

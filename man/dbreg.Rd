@@ -169,7 +169,18 @@ Keys must be nonmissing and unique on the estimation sample. The
 returned \code{fitted_table} names the table, with columns \code{row_id} and
 \code{eta} (link predictor including fixed effects and offset). Supply
 an open \code{conn} that supports session temporary tables and remove
-the table with \code{DBI::dbRemoveTable(conn, fit$fitted_table)} when done.}
+the table with \code{DBI::dbRemoveTable(conn, fit$fitted_table)} when done.
+For a warm start, supply \code{etastart} as the name of a numeric column
+containing the full starting linear predictor, including any offset.
+Use a predictor from the same model. If the first Fisher step needs
+halving, the starting predictor is projected onto the fitted design.
+Failure to find a decreasing step is an error.
+\code{max_iter} overrides \code{dbreg.glm_max_iter} for this fit only.
+\code{accept_max_iter = TRUE} allows a capped fit without a warning. The
+returned \code{max_iter_accepted} is true only if this option was used and
+the fit reached the limit without meeting the convergence criterion.
+\code{compute_vcov = FALSE} skips covariance estimation and returns missing
+covariance, standard errors, test statistics and p-values.}
 
 \item{...}{Additional arguments. Currently ignored, except to handle
 superseded arguments for backwards compatibility.}

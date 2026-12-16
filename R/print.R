@@ -81,9 +81,10 @@ print.dbreg = function(x, fe = FALSE, ...) {
   # Calculate goodness-of-fit metrics
   gof_vals = gof(x)
 
-  print_coeftable(ct, gof_vals = gof_vals, has_fes = !is.null(x[["fe"]]))
+  print_coeftable(ct, gof_vals = gof_vals, has_fes = !is.null(x[["fe"]]), show_signif = !identical(se_type, "none"))
   if (!is.null(family)) {
     cat(sprintf("Deviance: %s   IRLS iterations: %d\n", format(x[["deviance"]], big.mark = ","), x[["iterations"]]))
+    if (isTRUE(x[["max_iter_accepted"]])) cat("Iteration limit accepted without convergence.\n")
   }
   
   # Rows of FE levels with perfect fit, dropped by GLMs (like fixest)

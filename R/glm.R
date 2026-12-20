@@ -412,6 +412,7 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
   }
 
   inline = FALSE
+  estimate = NULL
   # Number each FE once. Working rows carry one-based level indices.
   key_joins = idx_select = level_idx = character(0)
   if (length(fe)) {
@@ -434,6 +435,10 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
     origin = index[["origin"]]
     inline = can_inline(counts)
     step[["inline_fe"]] = inline
+    if (inline) {
+      step[["fe_groups"]] = fe_group_plan(counts, fe_opts[["max_collect"]], length(x_names) + 1L)
+      if (!is.null(step[["fe_groups"]])) estimate = dialect_fe_estimate(step[["fe_groups"]])
+    }
     if (is.null(origin)) {
       key = step[["fe_index"]][["tables"]]
       key_joins = sprintf("LEFT JOIN %1$s dbreg_l%2$d ON t.%3$s = dbreg_l%2$d.dbreg_key", key, k, fe)
@@ -564,7 +569,7 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
                  "SUM(CASE WHEN dbreg_fes_w > 0 THEN dbreg_fes_w END) AS m%1$d"),
           0:length(x_names)
         )
-        items = c(items, means, fe_raw_sql(1L + length(x_names)))
+        items = c(items, means, fe_raw_sql(1L + length(x_names)), estimate)
       }
       query = paste0("SELECT ", paste(items, collapse = ", "), " FROM ", tb)
       info = db_query(conn, query)
@@ -599,6 +604,15 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
   old = list(b = 0, c = 1e-5, terms = list())
   dev_old = glm_deviance(db_query(conn, paste0("SELECT ", paste(glm_deviance_terms, collapse = ", "), " ", working_from(list(eta = "1e-05")))))
   pass = evaluate(list(eta = glm_fill(fsql[["start"]], y = y_sql, w = pw), joins = key_joins, select = idx_select))
+  # This estimate selects a plan only. The actual result is bounded
+  # and checked separately before any of its weights enter the solve.
+  groups = step[["fe_groups"]]
+  if (!is.null(groups)) {
+    est = as.numeric(pass[["info"]][["n_groups"]])
+    if (!is.finite(est) || est + sum(counts) > 0.9 * groups[["cap"]] ||
+        3 * est > as.numeric(pass[["info"]][["n_total"]])) step[["fe_groups"]] = NULL
+  }
+  estimate = NULL
   frame_pass = NULL
   dropped = character(0)
   x_center = NULL

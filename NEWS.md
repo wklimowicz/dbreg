@@ -48,6 +48,8 @@ _This NEWS file is best viewed on our [website](https://grantmcdermott.com/dbreg
   iterations and use consecutive integer levels directly. For well-scaled
   designs, the solver can recover the demeaned cross-products from the
   same aggregates.
+- For frequently repeated fixed-effect combinations, warehouse GLMs can
+  form the pairwise sums from one grouped result.
 
 ### Bug fixes
 

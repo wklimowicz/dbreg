@@ -207,7 +207,10 @@ glm_working_from = function(from_statement, fsql, lp, y, pw, offset = NULL) {
 # The deviance of the rows of a working source (glm_working_from()), as
 # aggregates, and read from their result: infinite when a row overflowed, with
 # attribute `at_bound` (whether any fitted value is at the bounds)
-glm_deviance_terms = c("SUM(dbreg_dev) AS dbreg_dev", "MAX(dbreg_over) AS dbreg_over", "MAX(dbreg_at_bound) AS dbreg_at_bound")
+glm_deviance_sql = function(conn, warm) {
+  loss = if (warm) dialect_accurate_sum(conn, "dbreg_dev") else "SUM(dbreg_dev)"
+  c(paste(loss, "AS dbreg_dev"), "MAX(dbreg_over) AS dbreg_over", "MAX(dbreg_at_bound) AS dbreg_at_bound")
+}
 glm_deviance = function(df) {
   structure(
     if (df[["dbreg_over"]] > 0) Inf else as.numeric(df[["dbreg_dev"]]),
@@ -306,18 +309,21 @@ glm_strategy = function(inputs) {
 execute_glm_strategy = function(inputs, chosen_strategy) {
   env2env(inputs, environment(), c(
     "conn", "fml", "fe", "yvar", "xvars", "weights", "intercept", "family",
-    "from_statement", "vcov_type_req", "verbose", "offset", "row_id"
+    "from_statement", "vcov_type_req", "verbose", "offset", "row_id", "etastart", "glm_control"
   ))
+  warm = !is.null(etastart)
+  glm_deviance_terms = glm_deviance_sql(conn, warm)
   fsql = glm_family_sql(family, conn)
   binomial = fsql[["binomial"]]
   pw = if (is.null(weights)) "1.0" else weights
-  max_iter = getOption("dbreg.glm_max_iter", 25L)
+  limit_arg = if (length(glm_control)) "glm_control$max_iter" else "dbreg.glm_max_iter"
+  max_iter = if (length(glm_control)) glm_control[["max_iter"]] else getOption("dbreg.glm_max_iter", 25L)
   tol = getOption("dbreg.glm_tol", 1e-8)
-  valid_max_iter = length(max_iter) == 1L && is.numeric(max_iter) &&
+  valid_max_iter = length(max_iter) == 1L && is.numeric(max_iter) && is.null(dim(max_iter)) &&
     is.finite(max_iter) && max_iter >= 1 && max_iter <= .Machine[["integer.max"]] &&
     max_iter == floor(max_iter)
   if (!valid_max_iter) {
-    stop("`dbreg.glm_max_iter` must be a positive integer.", call. = FALSE)
+    stop(sprintf("`%s` must be a positive integer.", limit_arg), call. = FALSE)
   }
   max_iter = as.integer(max_iter)
   valid_tol = length(tol) == 1L && is.numeric(tol) && is.finite(tol) && tol > 0
@@ -398,16 +404,28 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
     }
   }
 
-  # Auxiliary columns must not alter which rows the model retains. Check
-  # the key only after dropping incomplete, zero-weight and perfect-fit rows.
-  if (!is.null(row_id)) {
-    key = row_id
-    valid = sql_not_nan(conn, from_statement, row_id)
-    if (length(valid)) key = paste("CASE WHEN", valid, "THEN", key, "END")
-    checks = c(dialect_count(conn, alias = "n"), dialect_count(conn, key, distinct = TRUE, alias = "n_keys"))
+  # Check auxiliary columns after sample selection, including perfect fits.
+  if (!is.null(row_id) || !is.null(etastart)) {
+    checks = dialect_count(conn, alias = "n")
+    if (!is.null(row_id)) {
+      key = row_id
+      valid = sql_not_nan(conn, from_statement, row_id)
+      if (length(valid)) key = paste("CASE WHEN", valid, "THEN", key, "END")
+      checks = c(checks, dialect_count(conn, key, distinct = TRUE, alias = "n_keys"))
+    }
+    if (!is.null(etastart)) {
+      checks = c(checks, dialect_count(conn, etastart, alias = "n_eta"),
+                 sprintf("MIN(%s) AS eta_lo", etastart), sprintf("MAX(%s) AS eta_hi", etastart))
+    }
     counts = db_query(conn, paste("SELECT", paste(checks, collapse = ", "), from_statement))
-    if (counts[["n_keys"]] != counts[["n"]]) {
+    if (!is.null(row_id) && counts[["n_keys"]] != counts[["n"]]) {
       stop("`row_id` must be nonmissing and unique on the estimation sample.", call. = FALSE)
+    }
+    if (!is.null(etastart)) {
+      bounds = c(counts[["eta_lo"]], counts[["eta_hi"]])
+      if (counts[["n_eta"]] != counts[["n"]] || !is.numeric(bounds) || !all(is.finite(bounds))) {
+        stop("`etastart` must be finite and numeric on the estimation sample.", call. = FALSE)
+      }
     }
   }
 
@@ -504,9 +522,9 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
   # every state is, from R, before its rows are evaluated, so that the tables
   # of one iteration aren't built on those of the last.
   hold_rows = dialect_temp_tables_hold_rows(conn)
-  materialize = function(state) {
+  materialize = function(state, compact = FALSE) {
     ks = vapply(state[["terms"]], `[[`, numeric(1), "k")
-    if (!length(ks) || (hold_rows && !anyDuplicated(ks))) {
+    if (!length(ks) || (!compact && hold_rows && !anyDuplicated(ks))) {
       return(state)
     }
     state[["terms"]] = lapply(seq_along(fe), function(k) {
@@ -527,7 +545,11 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
   # with the columns of a direct solve (fe_solver_base_select()), from which
   # the next frame solves if the step is accepted; without, the moments of
   # the next step are summed with the deviance, in one query.
-  evaluate = function(lp) {
+  evaluate = function(lp, last = FALSE) {
+    if (last) {
+      sql = paste("SELECT", paste(glm_deviance_terms, collapse = ", "), working_from(lp))
+      return(list(lp = lp, dev = glm_deviance(db_query(conn, sql))))
+    }
     if (length(fe)) {
       tb = tmp[["create"]](paste0(
         "SELECT ", paste(c(fe_solver_base_select(step, x_sql, sprintf("dbreg_fes_i%d", seq_along(fe))), "dbreg_dev", "dbreg_over", "dbreg_at_bound"), collapse = ", "),
@@ -557,13 +579,55 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
     live[["held"]] = intersect(live[["held"]], used)
   }
 
-  # The first step starts from glm()'s starting values; as in feglm(), the
-  # reference state of its step halving is eta = 1e-5 plus the offset, and
-  # its reference deviance that of eta = 1e-5
+  # Halving needs coefficients and FE, while the supplied link is just
+  # a column. Only if the first warm proposal overshoots, project that
+  # column (less offset) on the retained design at the same working weights.
+  warm_reference = function(active, start) {
+    aux = new.env()
+    env2env(step, aux)
+    aux[["yvar"]] = "dbreg_start"
+    # A no-FE trial may already have replaced step's working source with
+    # the rejected proposal. Rebuild the source at the supplied link.
+    aux[["from_statement"]] = paste0(
+      "FROM (SELECT *, dbreg_eta", if (!is.null(offset)) paste0(" - ", offset),
+      " AS dbreg_start ", working_from(start), ") dbreg_initial"
+    )
+    if (length(fe)) {
+      cols = fe_solver_base_select(aux, x_sql, sprintf("dbreg_fes_i%d", seq_along(fe)))
+      base = tmp[["create"]](paste("SELECT", paste(cols, collapse = ", "), aux[["from_statement"]]))
+      on.exit(tmp[["drop"]](base))
+      ref = build_fe_solver_frame(aux, x_sql, x_names, max_collect = fe_opts[["max_collect"]], base = base)
+      on.exit(ref[["cleanup"]](), add = TRUE, after = FALSE)
+    } else {
+      ref = build_base_frame(aux, x_sql, x_names)
+    }
+    sql = frame_moments_sql(ref, "dbreg_start", x_names, conn)
+    S = cross_moments(db_query(conn, sql), x_names, "dbreg_start", intercept = ref[["intercept"]])
+    prior = fit_ols(S, "dbreg_start", active)[["coef"]]
+    prior = setNames(as.numeric(prior), active)
+    if (length(fe)) {
+      state = frame_state(ref, prior[x_names])
+      # Copy only terms backed by tables that the auxiliary fit will drop.
+      if (length(ref[["fe_values"]][["value_tables"]])) state = materialize(state, compact = TRUE)
+      return(state)
+    }
+    list(b = prior[x_names], c = if (intercept) prior[["(Intercept)"]] else 0, terms = list())
+  }
+
+  # Cold fits keep glm()'s initialization and feglm()'s halving reference.
   old = list(b = 0, c = 1e-5, terms = list())
-  dev_old = glm_deviance(db_query(conn, paste0("SELECT ", paste(glm_deviance_terms, collapse = ", "), " ", working_from(list(eta = "1e-05")))))
+  if (!warm) {
+    dev_old = glm_deviance(db_query(conn, paste0("SELECT ", paste(glm_deviance_terms, collapse = ", "), " ", working_from(list(eta = "1e-05")))))
+  } else {
+    # etastart is the safe input alias, including the offset.
+    fsql[["start"]] = paste0("t.", etastart)
+  }
   pass = evaluate(list(eta = glm_fill(fsql[["start"]], y = y_sql, w = pw), joins = key_joins, select = idx_select))
   frame_pass = NULL
+  if (warm) {
+    dev_old = pass[["dev"]]
+    if (!is.finite(dev_old)) stop("The warm start has nonfinite deviance.", call. = FALSE)
+  }
   dropped = character(0)
   x_center = NULL
   converged = FALSE
@@ -646,24 +710,37 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
       new[["b"]] = new[["b"]][keep]
     }
 
-    # Step halving (feglm()): while the deviance is not finite or has grown,
-    # unless the step has converged; at the first step, a finite deviance
-    # after two halvings suffices
+    # A warm fit has a feasible reference loss from the start. Check every
+    # proposal against it, allowing only roundoff. A short scoring budget
+    # must still allow enough halvings to find a safe step.
+    last = warm && iter == max_iter
     new = materialize(new)
-    cand = evaluate(state_eta(new))
+    cand = evaluate(state_eta(new), last)
     dev = cand[["dev"]]
     dev_evol = dev - dev_old
     h = 0L
-    step_converged = is.finite(dev) && (abs(dev_evol) < tol || abs(dev_evol) / (0.1 + abs(dev)) < tol)
-    while (!step_converged && (!is.finite(dev) || dev > dev_old)) {
-      if (h == max_iter && !is.finite(dev)) {
-        stop(sprintf("[dbreg] IRLS diverged at iteration %d: step halving found no finite deviance.", iter), call. = FALSE)
+    threshold = if (warm) dev_old + 64 * .Machine[["double.eps"]] * (1 + abs(dev_old)) else dev_old
+    step_converged = !warm && is.finite(dev) && (abs(dev_evol) < tol || abs(dev_evol) / (0.1 + abs(dev)) < tol)
+    while (!step_converged && (!is.finite(dev) || dev > threshold)) {
+      if (warm) {
+        if (h == 25L) {
+          stop(errorCondition(
+            sprintf("[dbreg] Warm IRLS step %d did not decrease deviance after %d halvings.", iter, h),
+            class = "dbreg_step_halving_failed"
+          ))
+        }
+        if (iter == 1L && h == 0L) old = warm_reference(fit[["x"]], pass[["lp"]])
+      } else {
+        # The usual feglm() rule accepts a finite first step after two halvings.
+        if (h == max_iter && !is.finite(dev)) {
+          stop(sprintf("[dbreg] IRLS diverged at iteration %d: step halving found no finite deviance.", iter), call. = FALSE)
+        }
+        if (h == max_iter || (iter == 1 && is.finite(dev) && h >= 2)) break
       }
-      if (h == max_iter || (iter == 1 && is.finite(dev) && h >= 2)) break
       h = h + 1L
       drop_pass(cand)
       new = halfway(old, new)
-      cand = evaluate(state_eta(new))
+      cand = evaluate(state_eta(new), last)
       dev = cand[["dev"]]
     }
     if (h) {
@@ -682,10 +759,11 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
     if (converged) break
   }
   if (!converged) {
-    warning(sprintf(
-      "[dbreg] IRLS did not converge in %d iterations (see `dbreg.glm_max_iter`).%s", max_iter,
+    msg = sprintf(
+      "[dbreg] IRLS did not converge in %d iterations (see `%s`).%s", max_iter, limit_arg,
       if (h) " The coefficients are those of the last, halved, step, and their standard errors are approximate." else ""
-    ), call. = FALSE)
+    )
+    warning(warningCondition(msg, class = "dbreg_max_iter"))
   }
   # (`dev` is the deviance of the accepted state, as glm() checks its mu)
   if (isTRUE(attr(dev, "at_bound"))) {

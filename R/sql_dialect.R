@@ -380,6 +380,13 @@ dialect_is_nan = function(backend, x) {
   )
 }
 
+# Compensated summation where available. A warm start near the optimum
+# can have a first deviance change on the scale of aggregation noise.
+dialect_accurate_sum = function(backend, x) {
+  fn = if (dialect_backend(backend) == "duckdb") "FSUM" else "SUM"
+  sprintf("%s(%s)", fn, x)
+}
+
 #' Count rows or values
 #'
 #' `COUNT_BIG` on SQL Server, where `COUNT` is a 32-bit `INT` that overflows

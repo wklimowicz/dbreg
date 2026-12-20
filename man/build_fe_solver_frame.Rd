@@ -25,32 +25,29 @@ build_fe_solver_frame(
 it the solve is not attempted (\code{dbreg_fe_unsolved}, so \code{"auto"} falls
 back to alternating projections).}
 
-\item{base}{Optional table of the rows, with the columns of
-\code{\link[=fe_solver_base_select]{fe_solver_base_select()}}, that the caller owns (GLMs build it from each
-step's linear predictor). It then needs \code{inputs[["fe_index"]]}, the
-\code{\link[=fe_index]{fe_index()}} of the level tables its level numbers refer to. By default
+\item{base}{Optional table or subquery of working rows with the columns
+of \code{\link[=fe_solver_base_select]{fe_solver_base_select()}}. The caller supplies the matching level
+index in \code{inputs[["fe_index"]]} and may supply the working means in
+\code{inputs[["fe_means"]]} for this pass. Without a base or index,
 both are built here from \code{from_statement}.}
 }
 \value{
 The frame (see \code{R/frames.R}), whose \code{cleanup(keep)} drops the
 temporary tables it created but \code{keep}, and \code{fe_values}: \code{mu} (the means
 Z was centered at) and, for each FE in the order of \code{fe}, the \code{tables}
-holding its values (\code{dbreg_idx}, then \code{dbreg_g0}, \code{dbreg_g1}, ... for the
-columns of Z, \code{dbreg_g0} that of y; names that can't clash with the
-columns of the data they are joined to) and the \code{offsets} added to its
-level number to give \code{dbreg_idx};
-\code{value_tables} lists these tables once each.
+holding its solved values and the \code{offsets} added to its level number
+to give \code{dbreg_idx}. The columns \code{dbreg_g0}, \code{dbreg_g1}, ... correspond
+to Z, starting with y. \code{value_tables} lists the physical tables once
+each. When the values are passed in SQL, \code{inline_values} holds a
+matrix per effect and \code{value_tables} is empty.
 }
 \description{
-Same contract as the alternating projections branch of
-\code{\link[=build_demean_frame]{build_demean_frame()}}: a \code{demeaned} CTE with the FE and cluster
-identifiers, \code{dbreg_fes_w} and \verb{<var>_tilde} columns, read from temporary tables
-that \code{cleanup()} drops.
+As in \code{\link[=build_demean_frame]{build_demean_frame()}}, the \code{demeaned} CTE supplies FE and
+cluster identifiers, \code{dbreg_fes_w} and \verb{<var>_tilde} columns.
 }
 \details{
-The levels of each FE are numbered once, in a lookup (\code{dbreg_key},
-\code{dbreg_idx}) per FE (see \code{\link[=fe_key_sql]{fe_key_sql()}}), and each row carries its level
-numbers (\code{dbreg_fes_i1}, ...), so the sums and crosstabs below group by
-integers without joins.
+Each row carries an integer index per FE (\code{dbreg_fes_i1}, ...).
+A lookup maps the original levels to these indices. Consecutive
+integer levels can supply their own indices on SQL warehouses.
 }
 \keyword{internal}

@@ -44,6 +44,10 @@ _This NEWS file is best viewed on our [website](https://grantmcdermott.com/dbreg
   only matters for unweighted ones. (#122)
 - Databricks SQL warehouses can batch the queries for fixed-effect levels
   and pairwise weight sums in the direct solver.
+- GLMs on Databricks SQL warehouses can reuse fixed-effect indices across
+  iterations and use consecutive integer levels directly. For well-scaled
+  designs, the solver can recover the demeaned cross-products from the
+  same aggregates.
 
 ### Bug fixes
 

@@ -124,6 +124,16 @@
 #'   console? Defaults to `FALSE`. This can be overridden for a single call
 #'   by supplying `verbose = TRUE`, or set globally via
 #'   `options(dbreg.verbose = TRUE)`.
+#' @param row_id Optional column name or one-sided formula (e.g. `~id`) for
+#'   GLMs. Supply it to retain a session temporary table of fitted links on
+#'   a caller-owned `conn` that supports such tables. Keys must be nonmissing
+#'   and unique on the estimation sample, after missing, zero-weight and
+#'   perfect-fit rows are removed. The table named by `fit$fitted_table`
+#'   contains `row_id` and `eta` (including fixed effects and offset). Join
+#'   by key on the same connection and remove the table when done (e.g.
+#'   [DBI::dbRemoveTable()] on DuckDB, `DROP TEMP TABLE` on a Databricks
+#'   SQL warehouse). Backends that use regular tables or cached views in
+#'   place of session tables are unsupported. By default no table is retained.
 #' @param ... Additional arguments. Currently ignored, except to handle
 #'   superseded arguments for backwards compatibility.
 #'
@@ -374,6 +384,19 @@
 #' unlink(tmp)
 #' 
 #' #
+#' # Join fitted links by key on the original connection
+#' local({
+#'   con = DBI::dbConnect(duckdb::duckdb())
+#'   on.exit(DBI::dbDisconnect(con, shutdown = TRUE))
+#'   d = transform(mtcars, id = seq_len(nrow(mtcars)))
+#'   DBI::dbWriteTable(con, "cars", d)
+#'   fit = dbreg(am ~ wt, conn = con, table = "cars", family = binomial(), row_id = ~id)
+#'   on.exit(DBI::dbRemoveTable(con, fit$fitted_table), add = TRUE, after = FALSE)
+#'   DBI::dbExecute(con, paste("CREATE TEMP TABLE scored AS SELECT c.*, f.eta",
+#'     "FROM cars c JOIN", fit$fitted_table, "f ON c.id = f.row_id"))
+#'   DBI::dbGetQuery(con, "SELECT id, eta FROM scored ORDER BY id LIMIT 3")
+#' })
+#'
 #' ## Big dataset ----
 #' 
 #' # For a more compelling and appropriate dbreg use-case, i.e. regression on a
@@ -401,6 +424,7 @@ dbreg = function(
   # (after the arguments of earlier versions, which positional calls keep)
   family = "gaussian",
   offset = NULL,
+  row_id = NULL,
   ...
 ) {
 
@@ -414,6 +438,13 @@ dbreg = function(
   if (strategy == "within") strategy = "demean"  # alias
   family = glm_family(family) # NULL for OLS
   weights = parse_weights(weights)
+  if (!is.null(row_id)) {
+    if (is.null(family)) stop("`row_id` requires a GLM family.", call. = FALSE)
+    row_id = parse_column(row_id, "row_id")
+    if (is.null(conn) || dialect_regular_temp_tables(conn) || !dialect_temp_tables_hold_rows(conn)) {
+      stop("Retaining fitted links requires a caller-owned `conn` with session temporary tables.", call. = FALSE)
+    }
+  }
   offset_parsed = parse_offset(offset)
   offset = offset_parsed[["var"]]
   offset_fun = offset_parsed[["fun"]]
@@ -436,7 +467,7 @@ dbreg = function(
     c(
       "fml", "conn", "table", "data", "path", "family", "weights", "offset", "offset_fun", "vcov_type_req",
       "cluster_var", "cluster_dims", "ssc", "strategy", "sql_only", "data_only", "compress_ratio",
-      "compress_nmax", "drop_missings", "verbose"
+      "compress_nmax", "drop_missings", "verbose", "row_id"
     )
   )
   # Release any connection/registration we create, including on errors during
@@ -450,8 +481,14 @@ dbreg = function(
   if (!is.null(family)) {
     chosen_strategy = glm_strategy(inputs)
     # (evaluated first: it registers the display names finalize reads)
+    # Transfer ownership only once the complete fit can be returned.
+    on.exit(if (!is.null(inputs[["pending_table"]])) {
+      dialect_drop_table(detect_backend(conn), conn, inputs[["pending_table"]])
+    }, add = TRUE, after = FALSE)
     result = execute_glm_strategy(inputs, chosen_strategy)
-    return(finalize_dbreg_result(result, inputs, chosen_strategy))
+    result = finalize_dbreg_result(result, inputs, chosen_strategy)
+    inputs[["pending_table"]] = NULL
+    return(result)
   }
 
   # Choose strategy (mutates inputs[["is_balanced"]], inputs[["compression_ratio_est"]])
@@ -489,7 +526,7 @@ process_dbreg_inputs = function(inputs) {
     environment(),
     c(
       "fml", "conn", "table", "data", "path", "weights", "offset", "family", "cluster_var", "cluster_dims",
-      "compress_ratio", "drop_missings"
+      "compress_ratio", "drop_missings", "row_id"
     )
   )
 
@@ -517,7 +554,7 @@ process_dbreg_inputs = function(inputs) {
   src = safe_source(
     conn,
     from_statement,
-    c(model_vars(fml_parsed[["fml"]]), weights, cluster_var, offset),
+    c(model_vars(fml_parsed[["fml"]]), weights, cluster_var, offset, row_id),
     project = !is.null(family) || !is.null(offset)
   )
   from_statement = src[["from_statement"]]
@@ -528,6 +565,7 @@ process_dbreg_inputs = function(inputs) {
   offset = src[["to_safe"]](offset)
   cluster_var = src[["to_safe"]](cluster_var)
   cluster_dims = if (!is.null(cluster_dims)) lapply(cluster_dims, src[["to_safe"]])
+  row_id = src[["to_safe"]](row_id)
   fml = fml_parsed[["fml"]]
   yvar = fml_parsed[["yvar"]]
   xvars = fml_parsed[["xvars"]]
@@ -576,7 +614,7 @@ process_dbreg_inputs = function(inputs) {
     c(
       "fml", "yvar", "xvars", "term_labels", "has_interactions", "intercept", "fe",
       "from_statement", "compress_ratio", "any_continuous", "is_balanced",
-      "weights", "offset", "offset_col", "cluster_var", "cluster_dims", "name_map", "source_map"
+      "weights", "offset", "offset_col", "cluster_var", "cluster_dims", "name_map", "source_map", "row_id"
     )
   )
   invisible(inputs)
@@ -622,15 +660,17 @@ parse_offset = function(offset) {
 #'   (e.g. `~w`).
 #' @return The column name, or `NULL`.
 #' @keywords internal
-parse_weights = function(weights) {
-  if (inherits(weights, "formula") && length(weights) == 2L && is.name(weights[[2]])) {
-    return(as.character(weights[[2]]))
+parse_weights = function(weights) parse_column(weights, "weights")
+
+parse_column = function(x, arg) {
+  if (inherits(x, "formula") && length(x) == 2L && is.name(x[[2]])) {
+    return(as.character(x[[2]]))
   }
-  if (is.null(weights) || (is.character(weights) && length(weights) == 1L)) {
-    return(weights)
+  if (is.null(x) || (is.character(x) && length(x) == 1L && !is.na(x) && nzchar(x))) {
+    return(x)
   }
   stop(
-    "`weights` must be a column name or a one-sided formula of a column, e.g. ~w. ",
+    sprintf("`%s` must be a column name or a one-sided formula of a column. ", arg),
     "Store transformations in a column first.",
     call. = FALSE
   )

@@ -74,14 +74,17 @@ build_base_frame = function(inputs, x_sql, x_names) {
 #' @return Names of the absorbed regressors.
 #' @keywords internal
 absorbed_regressors = function(inputs, frame, x_sql, x_names, ss) {
-  base = build_base_frame(inputs, x_sql, x_names)
-  w = if (is.null(base[["weights_expr"]])) "1.0" else base[["weights_expr"]]
-  x = dialect_cast_double(inputs[["conn"]], x_names)
-  sql = paste0(
-    base[["cte_sql"]], "\nSELECT SUM(", w, ") AS sum_w, ",
-    paste(sprintf("SUM(%s * %s * %s) AS ss%d", w, x, x, seq_along(x)), collapse = ", "), " FROM base"
-  )
-  raw = as.numeric(db_query(inputs[["conn"]], sql)[1, ])
+  raw = frame[["raw_sums"]]
+  if (is.null(raw)) {
+    base = build_base_frame(inputs, x_sql, x_names)
+    w = if (is.null(base[["weights_expr"]])) "1.0" else base[["weights_expr"]]
+    x = dialect_cast_double(inputs[["conn"]], x_names)
+    sql = paste0(
+      base[["cte_sql"]], "\nSELECT SUM(", w, ") AS sum_w, ",
+      paste(sprintf("SUM(%s * %s * %s) AS ss%d", w, x, x, seq_along(x)), collapse = ", "), " FROM base"
+    )
+    raw = as.numeric(db_query(inputs[["conn"]], sql)[1, ])
+  }
   noise = (1e6 * .Machine[["double.eps"]])^2 * raw[-1] + raw[1] * (10 * frame[["ap_tol"]])^2
   x_names[which(ss[x_names] <= noise)]
 }

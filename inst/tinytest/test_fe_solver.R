@@ -278,3 +278,65 @@ expect_equal(sol$x[1, 1], 0, info = "reference level set to 0")
 expect_true(max(abs(dbreg:::fe_apply_s(N1, n1, O, d, sol$x) - r)) < 1e-12, info = "reduced solve, reference level")
 
 options(old_solver)
+
+# Absorption uses the raw scale of each variable on the exact working rows.
+local({
+  set.seed(101)
+  n = 3600L
+  d = data.frame(a = sample(30, n, TRUE), b = sample(12, n, TRUE),
+                 x = rnorm(n), z = rnorm(n), w = runif(n, 0.25, 2))
+  d$y = rbinom(n, 1, plogis(.3 * d$x - .15 * d$z))
+  d$constant = 3.1 * d$a
+  d$varying = 1e4 * d$b + d$z
+  d$w[1:5] = 0
+  d$varying[6:10] = NA_real_
+  d$y[d$a == 1] = 0L
+  con = DBI::dbConnect(duckdb::duckdb(config = list(threads = "1")))
+  on.exit(DBI::dbDisconnect(con, shutdown = TRUE))
+  for (link in list(gaussian(), binomial("logit"))) {
+    m = dbreg(y ~ x + constant + varying | a + b, data = d, conn = con,
+              weights = ~w, family = link, strategy = "demean", vcov = ~a)
+    # Removing a regressor entirely in the FE span and subtracting an FE
+    # from another column both preserve the two remaining slopes.
+    ref = dbreg(y ~ x + z | a + b, data = d[!is.na(d$varying), ], conn = con,
+                weights = ~w, family = link, strategy = "demean", vcov = ~a)
+    expect_identical(unname(m$collin.var), "constant")
+    expect_true(identical(names(coef(m)), c("x", "varying")))
+    expect_equal(unname(coef(m)), unname(coef(ref)), tolerance = 1e-6)
+    expect_equal(unname(vcov(m)), unname(vcov(ref)), tolerance = 1e-6)
+    expect_equal(m$nobs_orig, ref$nobs_orig)
+  }
+  # A one-FE GLM uses the same direct solver, with a different FE solve.
+  one = dbreg(y ~ x + constant | a, data = d, conn = con, weights = ~w, family = binomial())
+  target = glm(y ~ x + factor(a), data = d[d$a != 1, ], family = quasibinomial(), weights = w)
+  expect_identical(unname(one$collin.var), "constant")
+  expect_equal(unname(coef(one)), unname(coef(target)["x"]), tolerance = 1e-5)
+
+  # IV checks the union of the regressors and instruments, in that order.
+  d$endog = d$z + rnorm(n)
+  iv = dbivreg(y ~ x | a + b | endog ~ constant + z, data = d, conn = con, weights = ~w, vcov = ~a)
+  ref = dbivreg(y ~ x | a + b | endog ~ z, data = d, conn = con, weights = ~w, vcov = ~a)
+  expect_identical(unname(iv$collin.var), "constant")
+  expect_equal(coef(iv), coef(ref), tolerance = 1e-8)
+  expect_equal(vcov(iv), vcov(ref), tolerance = 1e-8)
+
+  # Raw scales are internal to the absorption check.
+  sums = dbreg(y ~ x + z | a + b, data = d, conn = con, weights = ~w,
+               strategy = "demean", data_only = TRUE)
+  expect_false(any(grepl("^ss[0-9]+$", names(sums))))
+})
+
+# Adding the 61 raw squares to the later moments pass would exceed
+# SQLite's column limit. The centering pass still fits comfortably.
+if (requireNamespace("RSQLite", quietly = TRUE)) local({
+  con = DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+  on.exit(DBI::dbDisconnect(con))
+  set.seed(142)
+  x = as.data.frame(matrix(rnorm(500 * 61), 500))
+  d = data.frame(y = rnorm(500), a = sample(10, 500, TRUE), b = sample(5, 500, TRUE),
+                 w = runif(500, .5, 2), x)
+  DBI::dbWriteTable(con, "obs", d)
+  fml = as.formula(paste("y ~", paste(names(x), collapse = " + "), "| a + b"))
+  fit = dbreg(fml, conn = con, table = "obs", weights = ~w, strategy = "demean", vcov = "iid")
+  expect_equal(coef(fit), coef(feols(fml, d, weights = ~w)), tolerance = 1e-7)
+})

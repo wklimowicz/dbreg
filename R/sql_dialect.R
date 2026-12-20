@@ -866,10 +866,38 @@ dialect_fe_pivot = function(cross, m) {
   )
 }
 
-dialect_has_perfect_level = function(conn, fe, from_statement, perfect) {
+# Databricks only. Numerical values are produced by the solver and are
+# encoded as round-trippable doubles. One query per consumer references
+# each effect once, so the largest payload appears once per SQL statement.
+dialect_fe_values = function(x) {
+  stopifnot(nrow(x) > 0, ncol(x) > 0, all(is.finite(x)))
+  j = seq_len(ncol(x)) - 1L
+  if (ncol(x) == 1L) {
+    fields = "col AS dbreg_g0"
+    text = paste(sprintf("%.17g", x[, 1L]), collapse = ",")
+    type = "DOUBLE"
+  } else {
+    fields = paste(sprintf("col[%d] AS dbreg_g%d", j, j), collapse = ", ")
+    rows = do.call(paste, c(lapply(seq_len(ncol(x)), function(i) sprintf("%.17g", x[, i])), list(sep = ",")))
+    text = paste0("[", rows, "]", collapse = ",")
+    type = "ARRAY<DOUBLE>"
+  }
+  paste0("(SELECT pos + 1 AS dbreg_idx, ", fields, " FROM posexplode(from_json('[", text,
+         "]', 'ARRAY<", type, ">')))")
+}
+
+# One row per observed level in the inner query. A NULL at the active
+# dimension leaves a level uncounted, unlike a grouping-set placeholder.
+dialect_fe_summary = function(conn, fe, from_statement, perfect) {
+  cols = paste0("dbreg_k", seq_along(fe))
+  stats = sprintf("COUNT(%1$s) AS g%2$d, MIN(%1$s) AS lo%2$d, MAX(%1$s) AS hi%2$d",
+                  cols, seq_along(cols))
   query = paste0(
-    "SELECT 1 FROM (SELECT * ", from_statement, ") t GROUP BY GROUPING SETS (",
-    paste0("(", fe, ")", collapse = ", "), ") HAVING ", perfect, " LIMIT 1"
+    "SELECT COUNT(*) AS n, MAX(hit) AS hit, ", paste(stats, collapse = ", "),
+    " FROM (SELECT ", paste(fe, "AS", cols, collapse = ", "),
+    ", CASE WHEN ", perfect, " THEN 1 ELSE 0 END AS hit",
+    " FROM (SELECT * ", from_statement, ") t GROUP BY GROUPING SETS (",
+    paste0("(", fe, ")", collapse = ", "), ")) s"
   )
-  nrow(dbGetQuery(conn, query)) > 0L
+  dbGetQuery(conn, query)
 }

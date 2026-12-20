@@ -27,8 +27,23 @@ clean = dbreg:::dialect_fe_keys(c("a", "label"), "FROM base WHERE label IS NOT N
     "clean_keys"
   })
 expect_equal(dbreg:::fe_shared_index(con, clean)[["G"]], c(2, 2))
-expect_true(dbreg:::dialect_has_perfect_level(con, c("a", "b"), "FROM base", "MIN(z) > 3"))
-expect_false(dbreg:::dialect_has_perfect_level(con, c("a", "b"), "FROM base", "MIN(z) > 5"))
+summary_fe = function(from, perfect = "MIN(z) > 5") {
+  dbreg:::dialect_fe_summary(con, c("a", "b"), from, perfect)
+}
+expect_equal(summary_fe("FROM base", "MIN(z) > 3")[["hit"]], 1L)
+expect_equal(summary_fe("FROM base")[["hit"]], 0L)
+# A native integer range can be numbered by subtracting its minimum.
+# Non-integer types, real NULLs and holes must use the ordinary lookup.
+index = function(b) {
+  from = paste0("FROM (SELECT CAST(a AS INT) - 3 AS a, ", b, " AS b, z FROM base) x")
+  dbreg:::glm_dense_index(summary_fe(from), 1:2)
+}
+expect_equal(index("CAST(b AS INT)"), list(G = c(2, 3), origin = c(-2, 1)))
+expect_true(is.null(index("CAST(2*b AS INT)")))
+expect_true(is.null(index("CAST(NULLIF(b,3) AS INT)")))
+expect_true(is.null(index("CAST(b AS BIGINT)")))
+expect_true(is.null(index("b")))
+expect_true(is.null(index("label")))
 keys = DBI::dbGetQuery(con, "SELECT * FROM keys ORDER BY dbreg_dim, dbreg_idx")
 expect_equal(keys[["dbreg_k1"]][1:2], c(1, 2))
 expect_equal(sort(keys[["dbreg_k2"]]), c("x", "y"))

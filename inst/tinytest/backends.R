@@ -122,9 +122,12 @@ backend_write = function(conn, name, df) {
 
 backend_write_sql = function(conn, name, df, kind = "TABLE") {
   type = vapply(df, function(v) {
+    if (is.logical(v)) return("BOOLEAN")
     if (is.character(v)) "STRING" else if (is.integer(v)) "INT" else "DOUBLE"
   }, "")
   DBI::dbExecute(conn, sprintf("CREATE %s %s (%s)", kind, name, paste(names(df), type, collapse = ", ")))
+  # If an INSERT fails, clean up only a table this call created.
+  if (kind == "TABLE") on.exit(try(DBI::dbExecute(conn, paste("DROP TABLE", name)), silent = TRUE))
   lit = function(v) {
     if (is.character(v)) {
       out = dbreg:::dialect_string_literal(conn, v)
@@ -140,6 +143,7 @@ backend_write_sql = function(conn, name, df, kind = "TABLE") {
   for (chunk in split(rows, ceiling(seq_along(rows) / 500))) {
     DBI::dbExecute(conn, sprintf("INSERT INTO %s VALUES (%s)", name, paste(chunk, collapse = "), (")))
   }
+  on.exit(NULL)
   invisible(TRUE)
 }
 
@@ -150,12 +154,9 @@ backend_write_sql = function(conn, name, df, kind = "TABLE") {
 backend_fixture = function(backend, conn, name, df) {
   if (backend %in% c("databricks", "spark")) {
     temp_tbl = isTRUE(dbreg:::dialect_spark_temp_tables(conn))
-    if (temp_tbl) {
-      backend_write_sql(conn, name, df, kind = "OR REPLACE TEMPORARY TABLE")
-    } else {
-      try(DBI::dbExecute(conn, paste("DROP TABLE IF EXISTS", name)), silent = TRUE)
-      backend_write_sql(conn, name, df, kind = "TABLE")
-    }
+    # On a cluster, fail on an existing table instead of dropping it.
+    kind = if (temp_tbl) "OR REPLACE TEMPORARY TABLE" else "TABLE"
+    backend_write_sql(conn, name, df, kind = kind)
     return(function() {
       drop_sql = if (temp_tbl) paste("DROP TEMPORARY TABLE IF EXISTS", name) else paste("DROP TABLE IF EXISTS", name)
       try(DBI::dbExecute(conn, drop_sql), silent = TRUE)

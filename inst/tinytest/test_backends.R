@@ -185,6 +185,20 @@ expect_equal(
 )
 expect_error(dbreg:::dialect_write_temp_table("spark", warehouse, "g", data.frame(idx = 1:2, g0 = c(1, NaN))),
              "finite", info = "literal upload: no NaN")
+
+# On a cluster, create a typed fixture without dropping a pre-existing table.
+source("backends.R")
+fixture = data.frame(bin = TRUE)
+expect_equal(
+  statements(backend_fixture("databricks", cluster, "dat", fixture)),
+  c("CREATE TABLE dat (bin BOOLEAN)", "INSERT INTO dat VALUES (TRUE)")
+)
+# Only a successful CREATE gives the uploader a table to clean up.
+expect_error(backend_write_sql(regular("CREATE"), "dat", fixture), "Access Denied")
+expect_equal(tail(sent[["sql"]], 1), "CREATE TABLE dat (bin BOOLEAN)")
+expect_error(backend_write_sql(regular("INSERT"), "dat", fixture), "Access Denied")
+expect_equal(tail(sent[["sql"]], 1), "DROP TABLE dat")
+
 removeMethod("dbGetInfo", "FakeSparkConnection")
 removeMethod("dbExecute", "FakeSparkConnection")
 removeMethod("dbGetQuery", "FakeSparkConnection")
@@ -216,7 +230,6 @@ if (!nzchar(Sys.getenv("DBREG_TEST_BACKENDS"))) {
 }
 if (!requireNamespace("fixest", quietly = TRUE)) exit_file("fixest not installed")
 library(fixest)
-source("backends.R")
 
 tol = 1e-6
 tol_ap = 1e-5 # alternating projections stop at their own tolerance

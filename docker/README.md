@@ -14,15 +14,14 @@ checks them against fixest.
 | MySQL      | `mysql:8.4`                       | RMariaDB                         |
 | MariaDB    | `mariadb:11`                      | RMariaDB                         |
 | SQL Server | `mssql/server:2022` (x86_64 only) | odbc + ODBC Driver 18            |
-| Spark      | `apache/spark:4.0.1` Thrift server | odbc + Simba Spark (as Databricks) |
+| Spark      | `apache/spark:4.2.0` Thrift server | odbc + Simba Spark (as Databricks) |
 
-Databricks itself can't run locally. The Spark container talks through the
-same ODBC driver that `odbc::databricks()` uses, but the two differ where it
-matters: open-source Spark has no `CREATE TEMPORARY TABLE ... AS`, Databricks
-SQL warehouses have no `CACHE TABLE`, and the driver's `dbWriteTable()` fails
-on the first and has miswritten rows on the second. A pass on the Spark
-container says little about Databricks: run the tests on a workspace too (see
-[Databricks](#databricks)).
+The local Spark container exercises cached temporary views through the
+Thrift server. A Databricks SQL warehouse uses session temporary tables.
+Matching the Spark version still leaves those two SQL paths to test.
+Run the [Databricks tests](#databricks) separately for warehouse changes.
+The Spark fixture uses SQL literals for uploads because `dbWriteTable()`
+can fail or miswrite rows through the driver.
 
 ## Usage
 
@@ -65,9 +64,10 @@ con = backend_connect("postgres")
 `DBREG_TEST_BACKENDS=databricks` runs the same tests on a Databricks SQL
 warehouse or cluster of your own, through `odbc::databricks()`. It is never
 part of `all`. On a SQL warehouse, the fixture is a session temporary table
-(no catalog write permissions needed); on a cluster without session temporary
+and needs no catalog write permissions. On a cluster without session temporary
 tables, set `DBREG_DATABRICKS_CATALOG` and `DBREG_DATABRICKS_SCHEMA` to a
-schema you can write to.
+writable test schema. Fixture creation fails if `dat` or `dat_ov` already
+exists there.
 
 ```bash
 export DATABRICKS_HOST=https://<workspace>.cloud.databricks.com

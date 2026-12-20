@@ -503,10 +503,21 @@ for (backend in backends_requested()) {
     options(op)
   }
 
-  # A first step that overshoots (a high-leverage row of tiny weight): eta
-  # passes exp()'s range, an error on Postgres and SQL Server, where DuckDB
-  # gives Inf and halves the step. Every backend follows DuckDB's path.
   if ("family" %in% names(formals(dbreg))) {
+    # Cloglog loss uses the proposed link even beyond the working bounds.
+    # Also test the overflow flag on engines that error on exp(800).
+    link = dbreg:::glm_family_sql(binomial("cloglog"), conn)
+    src = "FROM (SELECT 1 AS y, -50 AS eta UNION ALL SELECT 0, 4 UNION ALL SELECT 0, 800) d"
+    work = dbreg:::glm_working_from(src, link, list(eta = "t.eta"), "y", "1.0")
+    z = DBI::dbGetQuery(conn, paste("SELECT dbreg_dev, dbreg_over", work, "ORDER BY eta"))
+    expect_equal(as.numeric(z[["dbreg_dev"]]), c(100, 2 * exp(4), 0), tolerance = 1e-10,
+                 info = paste0("[", backend, "] cloglog tail deviance"))
+    expect_equal(as.numeric(z[["dbreg_over"]]), c(0, 0, 1),
+                 info = paste0("[", backend, "] cloglog overflow"))
+
+    # A first step that overshoots (a high-leverage row of tiny weight): eta
+    # passes exp()'s range, an error on Postgres and SQL Server, where DuckDB
+    # gives Inf and halves the step. Every backend follows DuckDB's path.
     fin_ov = tryCatch(backend_fixture(backend, conn, "dat_ov", dat_ov), error = function(e) e)
     if (inherits(fin_ov, "error")) {
       expect_true(FALSE, info = paste0("[", backend, "] write overflow fixture: ", conditionMessage(fin_ov)))

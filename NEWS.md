@@ -25,6 +25,8 @@ _This NEWS file is best viewed on our [website](https://grantmcdermott.com/dbreg
 ### New features
 
 - Supply `row_id` to retain fitted GLM links in a session table keyed by observation.
+- GLMs accept `etastart` for a warm start and `glm_control = list(max_iter = ...)`
+  for a per-fit iteration limit.
 
 - Multiway and interacted clustering, with **fixest**-style syntax, e.g.
   `vcov = ~firm + year` give twoway clustering _a la_ Cameron, Gelbach and
@@ -47,6 +49,8 @@ _This NEWS file is best viewed on our [website](https://grantmcdermott.com/dbreg
 
 ### Bug fixes
 
+- Binomial GLMs with a complementary log-log link now evaluate deviance
+  in the tails without clipping the loss at the working probability bounds.
 - Degrees of freedom now match **fixest** defaults throughout (#117, #127):
   - Clustered p-values and confidence intervals use G - 1 degrees of freedom
     (the smallest G with multiway clustering), not the residual df. With few

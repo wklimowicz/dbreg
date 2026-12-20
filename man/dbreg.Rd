@@ -24,6 +24,8 @@ dbreg(
   family = "gaussian",
   offset = NULL,
   row_id = NULL,
+  etastart = NULL,
+  glm_control = NULL,
   ...
 )
 }
@@ -173,6 +175,21 @@ by key on the same connection and remove the table when done (e.g.
 \code{\link[DBI:dbRemoveTable]{DBI::dbRemoveTable()}} on DuckDB, \verb{DROP TEMP TABLE} on a Databricks
 SQL warehouse). Backends that use regular tables or cached views in
 place of session tables are unsupported. By default no table is retained.}
+
+\item{etastart}{Optional column name or one-sided formula (e.g. \code{~eta})
+giving a finite numeric starting linear predictor for every retained
+GLM observation. Include any offset and fixed effects. For example,
+use the previous fit's links after changing weights on the same design.
+A first step requiring halving projects the starting link onto that
+design. If no non-increasing step is found after 25 halvings, the fit
+raises a \code{dbreg_step_halving_failed} error.}
+
+\item{glm_control}{Optional named list. Set \code{max_iter} to a positive
+integer to limit IRLS iterations for this fit. The default comes from
+the \code{dbreg.glm_max_iter} option (25). Reaching the limit before
+convergence signals a \code{dbreg_max_iter} warning. Use \code{\link[=withCallingHandlers]{withCallingHandlers()}}
+to handle an intentional cap selectively. Refit to convergence before
+using standard errors.}
 
 \item{...}{Additional arguments. Currently ignored, except to handle
 superseded arguments for backwards compatibility.}
@@ -420,7 +437,8 @@ local({
   on.exit(DBI::dbRemoveTable(con, fit$fitted_table), add = TRUE, after = FALSE)
   DBI::dbExecute(con, paste("CREATE TEMP TABLE scored AS SELECT c.*, f.eta",
     "FROM cars c JOIN", fit$fitted_table, "f ON c.id = f.row_id"))
-  DBI::dbGetQuery(con, "SELECT id, eta FROM scored ORDER BY id LIMIT 3")
+  dbreg(am ~ wt, conn = con, table = "scored", family = binomial(),
+        weights = ~mpg, etastart = ~eta, glm_control = list(max_iter = 50L))
 })
 
 ## Big dataset ----

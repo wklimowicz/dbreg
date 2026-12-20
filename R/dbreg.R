@@ -134,6 +134,19 @@
 #'   [DBI::dbRemoveTable()] on DuckDB, `DROP TEMP TABLE` on a Databricks
 #'   SQL warehouse). Backends that use regular tables or cached views in
 #'   place of session tables are unsupported. By default no table is retained.
+#' @param etastart Optional column name or one-sided formula (e.g. `~eta`)
+#'   giving a finite numeric starting linear predictor for every retained
+#'   GLM observation. Include any offset and fixed effects. For example,
+#'   use the previous fit's links after changing weights on the same design.
+#'   A first step requiring halving projects the starting link onto that
+#'   design. If no non-increasing step is found after 25 halvings, the fit
+#'   raises a `dbreg_step_halving_failed` error.
+#' @param glm_control Optional named list. Set `max_iter` to a positive
+#'   integer to limit IRLS iterations for this fit. The default comes from
+#'   the `dbreg.glm_max_iter` option (25). Reaching the limit before
+#'   convergence signals a `dbreg_max_iter` warning. Use [withCallingHandlers()]
+#'   to handle an intentional cap selectively. Refit to convergence before
+#'   using standard errors.
 #' @param ... Additional arguments. Currently ignored, except to handle
 #'   superseded arguments for backwards compatibility.
 #'
@@ -394,7 +407,8 @@
 #'   on.exit(DBI::dbRemoveTable(con, fit$fitted_table), add = TRUE, after = FALSE)
 #'   DBI::dbExecute(con, paste("CREATE TEMP TABLE scored AS SELECT c.*, f.eta",
 #'     "FROM cars c JOIN", fit$fitted_table, "f ON c.id = f.row_id"))
-#'   DBI::dbGetQuery(con, "SELECT id, eta FROM scored ORDER BY id LIMIT 3")
+#'   dbreg(am ~ wt, conn = con, table = "scored", family = binomial(),
+#'         weights = ~mpg, etastart = ~eta, glm_control = list(max_iter = 50L))
 #' })
 #'
 #' ## Big dataset ----
@@ -425,6 +439,8 @@ dbreg = function(
   family = "gaussian",
   offset = NULL,
   row_id = NULL,
+  etastart = NULL,
+  glm_control = NULL,
   ...
 ) {
 
@@ -443,6 +459,17 @@ dbreg = function(
     row_id = parse_column(row_id, "row_id")
     if (is.null(conn) || dialect_regular_temp_tables(conn) || !dialect_temp_tables_hold_rows(conn)) {
       stop("Retaining fitted links requires a caller-owned `conn` with session temporary tables.", call. = FALSE)
+    }
+  }
+  if (!is.null(etastart)) {
+    if (is.null(family)) stop("`etastart` requires a GLM family.", call. = FALSE)
+    etastart = parse_column(etastart, "etastart")
+  }
+  if (!is.null(glm_control)) {
+    if (is.null(family)) stop("`glm_control` requires a GLM family.", call. = FALSE)
+    if (!is.list(glm_control) || is.object(glm_control) ||
+        (length(glm_control) && !identical(names(glm_control), "max_iter"))) {
+      stop("`glm_control` must be a named list with only `max_iter`.", call. = FALSE)
     }
   }
   offset_parsed = parse_offset(offset)
@@ -467,7 +494,7 @@ dbreg = function(
     c(
       "fml", "conn", "table", "data", "path", "family", "weights", "offset", "offset_fun", "vcov_type_req",
       "cluster_var", "cluster_dims", "ssc", "strategy", "sql_only", "data_only", "compress_ratio",
-      "compress_nmax", "drop_missings", "verbose", "row_id"
+      "compress_nmax", "drop_missings", "verbose", "row_id", "etastart", "glm_control"
     )
   )
   # Release any connection/registration we create, including on errors during
@@ -526,7 +553,7 @@ process_dbreg_inputs = function(inputs) {
     environment(),
     c(
       "fml", "conn", "table", "data", "path", "weights", "offset", "family", "cluster_var", "cluster_dims",
-      "compress_ratio", "drop_missings", "row_id"
+      "compress_ratio", "drop_missings", "row_id", "etastart"
     )
   )
 
@@ -554,7 +581,7 @@ process_dbreg_inputs = function(inputs) {
   src = safe_source(
     conn,
     from_statement,
-    c(model_vars(fml_parsed[["fml"]]), weights, cluster_var, offset, row_id),
+    c(model_vars(fml_parsed[["fml"]]), weights, cluster_var, offset, row_id, etastart),
     project = !is.null(family) || !is.null(offset)
   )
   from_statement = src[["from_statement"]]
@@ -566,6 +593,7 @@ process_dbreg_inputs = function(inputs) {
   cluster_var = src[["to_safe"]](cluster_var)
   cluster_dims = if (!is.null(cluster_dims)) lapply(cluster_dims, src[["to_safe"]])
   row_id = src[["to_safe"]](row_id)
+  etastart = src[["to_safe"]](etastart)
   fml = fml_parsed[["fml"]]
   yvar = fml_parsed[["yvar"]]
   xvars = fml_parsed[["xvars"]]
@@ -614,7 +642,7 @@ process_dbreg_inputs = function(inputs) {
     c(
       "fml", "yvar", "xvars", "term_labels", "has_interactions", "intercept", "fe",
       "from_statement", "compress_ratio", "any_continuous", "is_balanced",
-      "weights", "offset", "offset_col", "cluster_var", "cluster_dims", "name_map", "source_map", "row_id"
+      "weights", "offset", "offset_col", "cluster_var", "cluster_dims", "name_map", "source_map", "row_id", "etastart"
     )
   )
   invisible(inputs)

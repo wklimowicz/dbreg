@@ -48,7 +48,7 @@ identifiers, \code{dbreg_fes_w} and \verb{<var>_tilde} columns, read from tempor
 that \code{cleanup()} drops.
 }
 \details{
-The levels of each FE are numbered once, in a table (\code{dbreg_key},
+The levels of each FE are numbered once, in a lookup (\code{dbreg_key},
 \code{dbreg_idx}) per FE (see \code{\link[=fe_key_sql]{fe_key_sql()}}), and each row carries its level
 numbers (\code{dbreg_fes_i1}, ...), so the sums and crosstabs below group by
 integers without joins.

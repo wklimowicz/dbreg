@@ -252,6 +252,10 @@ glm_temp_tables = function(conn) {
 glm_drop_perfect_fit = function(conn, fe, yvar, from_statement, binomial, create) {
   backend = detect_backend(conn)
   perfect = paste0("MAX(", yvar, ") <= 0", if (binomial) paste0(" OR MIN(", yvar, ") >= 1"))
+  # If there is any perfect level, preserve the order and repeat
+  # checks of the ordinary removal loop (one drop can expose another).
+  if (dialect_batch_fe(conn, length(fe)) &&
+      !dialect_has_perfect_level(conn, fe, from_statement, perfect)) return(from_statement)
   repeat {
     before = from_statement
     for (f in fe) {
@@ -399,7 +403,7 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
   if (length(fe)) {
     k = seq_along(fe)
     step[["fe_index"]] = tryCatch(
-      fe_index(conn, vapply(fe, function(f) tmp[["create"]](fe_key_sql(f, from_statement)), character(1))),
+      fe_build_index(conn, fe, from_statement, tmp[["create"]]),
       error = fe_failed
     )
     key = step[["fe_index"]][["tables"]]

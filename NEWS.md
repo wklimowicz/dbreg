@@ -42,6 +42,8 @@ _This NEWS file is best viewed on our [website](https://grantmcdermott.com/dbreg
   `verbose = TRUE`, the FE groups are counted in the same scan (and reported
   as approximate), and weighted two-way panels skip the balance check, which
   only matters for unweighted ones. (#122)
+- Databricks SQL warehouses can batch the queries for fixed-effect levels
+  and pairwise weight sums in the direct solver.
 
 ### Bug fixes
 

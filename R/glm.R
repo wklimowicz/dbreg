@@ -99,7 +99,7 @@ glm_family_sql = function(family, backend) {
     # (`overflow`), so that step halving goes on. The weight is mu itself,
     # not a square that would overflow first.
     log = list(
-      bounds = c(-1, 1) * (log(.Machine[["double.xmax"]]) - 10), overflow = TRUE,
+      bounds = c(-1, 1) * (log(.Machine[["double.xmax"]]) - 10), overflow = "dbreg_eta > {upper}",
       mu = floor_eps("EXP({eta})"), mu_eta = "{mu}", weight = "{mu}", start = ln("{y} + 0.1")
     )
   )
@@ -109,6 +109,22 @@ glm_family_sql = function(family, backend) {
     list(var = "{mu} * (1 - {mu})", dev = paste0("2 * (", ylogy, " + CASE WHEN {y} < 1 THEN (1 - {y}) * ", ln("(1 - {y}) / (1 - {mu})"), " ELSE 0 END)"))
   } else {
     list(var = "{mu}", dev = paste0("2 * (", ylogy, " - ({y} - {mu}))"))
+  }
+  # Keep the bounded working mean for scoring, but evaluate the loss at
+  # the proposed predictor. log(1 - mu) = -exp(eta), and below -18
+  # log(mu) = eta - exp(eta)/2 to double precision.
+  if (family[["link"]] == "cloglog") {
+    # Stay inside the portable EXP range. Above 700 a non-event
+    # triggers backtracking even if its prior weight is very small.
+    variance[["overflow"]] = "dbreg_eta > 700 AND {y} < 1"
+    hazard = "EXP(CASE WHEN dbreg_eta < -700 THEN -700 WHEN dbreg_eta > 700 THEN 700 ELSE dbreg_eta END)"
+    log_mu = paste0("CASE WHEN dbreg_eta < -18 THEN dbreg_eta - EXP(dbreg_etac) / 2 ELSE ", ln("{mu}"), " END")
+    # Near a fractional fit, the original log ratios vanish exactly at y = mu.
+    variance[["dev"]] = paste0(
+      "CASE WHEN dbreg_eta BETWEEN -18 AND 2 THEN ", variance[["dev"]], " ELSE ",
+      "2 * (CASE WHEN {y} > 0 THEN {y} * (", ln("{y}"), " - (", log_mu, ")) ELSE 0 END + ",
+      "CASE WHEN {y} < 1 THEN (1 - {y}) * (", ln("1 - {y}"), " + ", hazard, ") ELSE 0 END) END"
+    )
   }
   c(link, variance, binomial = binomial)
 }
@@ -148,7 +164,9 @@ glm_working_from = function(from_statement, fsql, lp, y, pw, offset = NULL) {
     glm_fill(fsql[["weight"]], mu = "dbreg_mu")
   }
   # (with `overflow`, rows past the bound are flagged rather than summed)
-  over = if (isTRUE(fsql[["overflow"]])) sprintf("dbreg_eta > %.17g", b[2]) else "1 = 0"
+  over = if (is.null(fsql[["overflow"]])) "1 = 0" else {
+    glm_fill(fsql[["overflow"]], y = y, upper = sprintf("%.17g", b[2]))
+  }
   # Fitted values numerically at the bounds of mu, as glm() checks them
   # (within 10 epsilon of 0, or of 1 for binomial; eta at the link's bounds
   # gives glm()'s mu of epsilon): a sign of separation

@@ -24,6 +24,8 @@ _This NEWS file is best viewed on our [website](https://grantmcdermott.com/dbreg
 
 ### New features
 
+- Supply `row_id` to retain fitted GLM links in a session table keyed by observation.
+
 - Multiway and interacted clustering, with **fixest**-style syntax, e.g.
   `vcov = ~firm + year` give twoway clustering _a la_ Cameron, Gelbach and
   Miller (2011), while `vcov = ~firm^year` interacts the clusters. Also

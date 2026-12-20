@@ -23,6 +23,7 @@ dbreg(
   verbose = getOption("dbreg.verbose", FALSE),
   family = "gaussian",
   offset = NULL,
+  row_id = NULL,
   ...
 )
 }
@@ -161,6 +162,17 @@ coefficient fixed at 1: a column name, or a one-sided formula of the
 column or of \code{log()}, \code{exp()} or \code{sqrt()} of it (e.g. \code{~log(exposure)}).
 For linear models, the outcome less the offset is regressed on the
 regressors. \code{predict()} adds it back from \code{newdata}.}
+
+\item{row_id}{Optional column name or one-sided formula (e.g. \code{~id}) for
+GLMs. Supply it to retain a session temporary table of fitted links on
+a caller-owned \code{conn} that supports such tables. Keys must be nonmissing
+and unique on the estimation sample, after missing, zero-weight and
+perfect-fit rows are removed. The table named by \code{fit$fitted_table}
+contains \code{row_id} and \code{eta} (including fixed effects and offset). Join
+by key on the same connection and remove the table when done (e.g.
+\code{\link[DBI:dbRemoveTable]{DBI::dbRemoveTable()}} on DuckDB, \verb{DROP TEMP TABLE} on a Databricks
+SQL warehouse). Backends that use regular tables or cached views in
+place of session tables are unsupported. By default no table is retained.}
 
 \item{...}{Additional arguments. Currently ignored, except to handle
 superseded arguments for backwards compatibility.}
@@ -398,6 +410,19 @@ dbDisconnect(con)
 unlink(tmp)
 
 #
+# Join fitted links by key on the original connection
+local({
+  con = DBI::dbConnect(duckdb::duckdb())
+  on.exit(DBI::dbDisconnect(con, shutdown = TRUE))
+  d = transform(mtcars, id = seq_len(nrow(mtcars)))
+  DBI::dbWriteTable(con, "cars", d)
+  fit = dbreg(am ~ wt, conn = con, table = "cars", family = binomial(), row_id = ~id)
+  on.exit(DBI::dbRemoveTable(con, fit$fitted_table), add = TRUE, after = FALSE)
+  DBI::dbExecute(con, paste("CREATE TEMP TABLE scored AS SELECT c.*, f.eta",
+    "FROM cars c JOIN", fit$fitted_table, "f ON c.id = f.row_id"))
+  DBI::dbGetQuery(con, "SELECT id, eta FROM scored ORDER BY id LIMIT 3")
+})
+
 ## Big dataset ----
 
 # For a more compelling and appropriate dbreg use-case, i.e. regression on a

@@ -288,7 +288,7 @@ glm_strategy = function(inputs) {
 execute_glm_strategy = function(inputs, chosen_strategy) {
   env2env(inputs, environment(), c(
     "conn", "fml", "fe", "yvar", "xvars", "weights", "intercept", "family",
-    "from_statement", "vcov_type_req", "verbose", "offset"
+    "from_statement", "vcov_type_req", "verbose", "offset", "row_id"
   ))
   fsql = glm_family_sql(family, conn)
   binomial = fsql[["binomial"]]
@@ -377,6 +377,19 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
         message(sprintf("[dbreg] %s observation(s) removed because of perfect fit (FE levels whose outcome is all 0%s)",
                         format(n_perfect_fit, big.mark = ","), if (binomial) " or all 1" else ""))
       }
+    }
+  }
+
+  # Auxiliary columns must not alter which rows the model retains. Check
+  # the key only after dropping incomplete, zero-weight and perfect-fit rows.
+  if (!is.null(row_id)) {
+    key = row_id
+    valid = sql_not_nan(conn, from_statement, row_id)
+    if (length(valid)) key = paste("CASE WHEN", valid, "THEN", key, "END")
+    checks = c(dialect_count(conn, alias = "n"), dialect_count(conn, key, distinct = TRUE, alias = "n_keys"))
+    counts = db_query(conn, paste("SELECT", paste(checks, collapse = ", "), from_statement))
+    if (counts[["n_keys"]] != counts[["n"]]) {
+      stop("`row_id` must be nonmissing and unique on the estimation sample.", call. = FALSE)
     }
   }
 
@@ -719,7 +732,7 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
   est = uncenter_fit(coef_state, vcov_mat, x_center, "dbreg_z")
   est[["vcov"]] = fix_multiway_vcov(est[["vcov"]])
 
-  list(
+  result = list(
     coeftable = gen_coeftable(est[["coef"]], est[["vcov"]], df_res, family),
     vcov = est[["vcov"]],
     fml = fml,
@@ -742,4 +755,17 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
     fe_values = fe_values,
     factor_levels = design[["factor_levels"]]
   )
+  if (!is.null(row_id)) {
+    # Materialize the accepted state before its solver tables are released.
+    lp = state_eta(old)
+    sql = paste(
+      paste0("SELECT t.", row_id, " AS row_id, ", lp[["eta"]], " AS eta"),
+      "FROM (SELECT *", from_statement, ") t", paste(lp[["joins"]], collapse = " ")
+    )
+    tb = dialect_temp_name(conn, basename(tempfile("dbreg_fitted_")))
+    dialect_create_temp_table(conn, conn, tb, sql)
+    inputs[["pending_table"]] = tb
+    result[["fitted_table"]] = tb
+  }
+  result
 }

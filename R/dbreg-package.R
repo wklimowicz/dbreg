@@ -37,6 +37,7 @@ globalVariables(c(
   "intercept",
   "offset",
   "path",
+  "row_id",
   "sql_only",
   "ssc",
   "strategy",

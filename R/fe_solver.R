@@ -78,6 +78,9 @@
 #'   step's linear predictor). It then needs `inputs[["fe_index"]]`, the
 #'   [fe_index()] of the level tables its level numbers refer to. By default
 #'   both are built here from `from_statement`.
+#' @param absorption Include the total weight and raw weighted sums of
+#'   squares of X for [absorbed_regressors()]. GLMs need these only on
+#'   the first solve.
 #' @return The frame (see `R/frames.R`), whose `cleanup(keep)` drops the
 #'   temporary tables it created but `keep`, and `fe_values`: `mu` (the means
 #'   Z was centered at) and, for each FE in the order of `fe`, the `tables`
@@ -87,7 +90,8 @@
 #'   level number to give `dbreg_idx`;
 #'   `value_tables` lists these tables once each.
 #' @keywords internal
-build_fe_solver_frame = function(inputs, x_sql, x_names, tag = "dbreg", max_collect = Inf, base = NULL) {
+build_fe_solver_frame = function(inputs, x_sql, x_names, tag = "dbreg", max_collect = Inf,
+                                  base = NULL, absorption = TRUE) {
   env2env(
     inputs,
     environment(),
@@ -139,11 +143,19 @@ build_fe_solver_frame = function(inputs, x_sql, x_names, tag = "dbreg", max_coll
   zc = sprintf("dbreg_fes_z%d", j)
 
   # Center Z at its weighted means, so that large constant offsets don't swamp
-  # the residual scale of the solve (FE absorb constants: E is unchanged)
-  mu = as.numeric(q(paste0(
-    "SELECT ", paste(sprintf("SUM(dbreg_fes_w * %s) / SUM(dbreg_fes_w) AS m%d", zc, j), collapse = ", "),
-    " FROM ", base, " WHERE dbreg_fes_w > 0"
+  # the residual scale of the solve (FE absorb constants: E is unchanged).
+  # Check absorption on the same positive-weight rows. The centering
+  # query is linear in the number of columns, even for a wide design.
+  terms = sprintf("SUM(dbreg_fes_w * %s) / SUM(dbreg_fes_w) AS m%d", zc, j)
+  absorption = absorption && length(x_names) && !isTRUE(inputs[["data_only"]])
+  if (absorption) {
+    terms = c(terms, "SUM(dbreg_fes_w) AS sum_w",
+              sprintf("SUM(dbreg_fes_w * %1$s * %1$s) AS ss%2$d", zc[-1L], j[-1L]))
+  }
+  totals = as.numeric(q(paste0(
+    "SELECT ", paste(terms, collapse = ", "), " FROM ", base, " WHERE dbreg_fes_w > 0"
   ))[1, ])
+  mu = totals[seq_len(nv)]
   zcm = sprintf("(%s - %.17g)", zc, mu)
 
   # One FE (GLMs): its values are the weighted means of Z by level, a1 = D1^-1 s
@@ -376,6 +388,7 @@ build_fe_solver_frame = function(inputs, x_sql, x_names, tag = "dbreg", max_coll
       sprintf("%.0f AS n_fe%d", G, seq_along(fe))
     ),
     inline_demean = TRUE,
+    raw_sums = if (absorption) totals[-seq_len(nv)],
     ap_tol = 0, # (no AP: only rounding noise left, see absorbed_regressors())
     cleanup = cleanup,
     fe_values = list(mu = mu, tables = tables, offsets = offsets, value_tables = unique(tables))

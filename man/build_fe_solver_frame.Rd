@@ -10,7 +10,8 @@ build_fe_solver_frame(
   x_names,
   tag = "dbreg",
   max_collect = Inf,
-  base = NULL
+  base = NULL,
+  absorption = TRUE
 )
 }
 \arguments{
@@ -30,6 +31,10 @@ back to alternating projections).}
 step's linear predictor). It then needs \code{inputs[["fe_index"]]}, the
 \code{\link[=fe_index]{fe_index()}} of the level tables its level numbers refer to. By default
 both are built here from \code{from_statement}.}
+
+\item{absorption}{Include the total weight and raw weighted sums of
+squares of X for \code{\link[=absorbed_regressors]{absorbed_regressors()}}. GLMs need these only on
+the first solve.}
 }
 \value{
 The frame (see \code{R/frames.R}), whose \code{cleanup(keep)} drops the

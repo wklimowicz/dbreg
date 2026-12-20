@@ -550,7 +550,8 @@ execute_glm_strategy = function(inputs, chosen_strategy) {
         frame = NULL
       }
       frame = tryCatch(
-        build_fe_solver_frame(step, x_sql, x_names, max_collect = fe_opts[["max_collect"]], base = pass[["base"]]),
+        build_fe_solver_frame(step, x_sql, x_names, max_collect = fe_opts[["max_collect"]],
+                              base = pass[["base"]], absorption = iter == 1L),
         error = fe_failed
       )
       frame_pass = pass
